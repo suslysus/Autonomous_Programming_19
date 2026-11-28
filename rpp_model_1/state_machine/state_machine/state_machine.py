@@ -1,3 +1,8 @@
+# [파일 역할] 차량 위치·장애물·회피 경로를 받아 현재 주행 상태와 제어기에 줄 경로를 결정한다.
+# 입력: 전역 경로, /car_state/frenet/odom, /perception/obstacles, /planner/avoidance/otwpnts.
+# 출력: state(주행 상태), local_waypoints(선택된 경로). 조향·가속 명령은 제어기가 계산한다.
+# 역할 분리: transitions.py는 다음 상태 선택, states.py는 그 상태에서 사용할 경로 선택,
+# state_machine_params.py는 판단 문턱·주기 등 설정을 담당한다.
 import os
 import rclpy
 import numpy as np
@@ -20,6 +25,7 @@ from state_machine.states import DefaultStateLogic
 from state_machine.state_machine_params import StateMachineParams
 
 
+# ROS의 초·나노초 표현을 실수 초로 바꿔 회피 경로의 시간 조건을 비교한다.
 def time_to_float(time_instant: Time):
     return time_instant.sec + time_instant.nanosec * 1e-9
 
@@ -36,6 +42,7 @@ class StateMachine(Node):
         # PARAMETER DECLARATION
         self.params = StateMachineParams(self)
 
+        # 이 버전은 FTG(빈 공간 추종)로의 자동 전환을 막는다. FTG 관련 함수가 있어도 기본은 꺼져 있다.
         self.ftg_disabled = True  # TODO: fix with global params?
 
         # update on parameter changes for rate
@@ -47,6 +54,7 @@ class StateMachine(Node):
         else:
             self.battery_level = self.params.volt_threshold + 1
 
+        # 필요한 메시지가 오기 전에 판단하지 않도록 전역 경로와 차량 위치부터 기다린다.
         self.max_speed = None
         self.create_subscription(WpntArray, "/global_waypoints", self.glb_wpnts_cb, 10)
         while self.max_speed is None:  # equivalent of wait for message
@@ -83,6 +91,7 @@ class StateMachine(Node):
             self.avoidance_wpnts = None
             self.create_subscription(OTWpntArray, '/planner/avoidance/otwpnts', self.avoidance_cb, 10)
 
+            # head_to_head 모드는 장애물 메시지를 최소 3회 받고 주행 판단을 준비한다.
             self.perception_count = 0
             self.obstacles = []
             self.create_subscription(ObstacleArray, "/perception/obstacles", self.obstacles_cb, 10)
@@ -113,6 +122,7 @@ class StateMachine(Node):
         self.x_viz = 0
         self.y_viz = 0
 
+        # mode에 따라 전환 함수를 선택한다. 장애물 회피 상태 전환은 head_to_head에서 사용한다.
         # choose how to transition between states
         if self.params.mode == 'dummy':
             self.state_transition = dummy_transition
@@ -148,6 +158,7 @@ class StateMachine(Node):
     def battery_cb(self, msg: VescStateStamped):
         self.battery_level = msg.state.voltage_input
 
+    # 속도 조정이 반영된 전역 경로를 저장하고, s를 경로 인덱스로 바꾸는 간격을 구한다.
     def glb_wpnts_scaled_cb(self, data: WpntArray):
         """
         Callback function of velocity interpolator subscriber.
@@ -163,6 +174,8 @@ class StateMachine(Node):
     def glb_wpnts_cb(self, data: WpntArray):
         self.max_speed = max([wpnt.vx_mps for wpnt in data.wpnts])
 
+    # Frenet 좌표에서 x 자리에 s(진행 거리), y 자리에 d(횡방향 편차)가 실려 온다.
+    # 여기의 랩 검출은 s가 40 m 초과에서 10 m 미만으로 바뀌는 트랙 기준 조건이다.
     def car_state_frenet_cb(self, msg: Odometry):
         self.cur_s = msg.pose.pose.position.x
         self.cur_d = msg.pose.pose.position.y
@@ -171,6 +184,7 @@ class StateMachine(Node):
                 self.lap_count = getattr(self, 'lap_count', 0) + 1
         self.prev_s = self.cur_s
 
+    # 비어 있지 않은 회피 경로를 받으면 TTL(초×루프 주기)을 다시 채워 일정 시간 유지한다.
     def avoidance_cb(self, data: OTWpntArray):
         """Subscribes to spliner waypoints"""
         if len(data.wpnts) > 0:
@@ -179,6 +193,8 @@ class StateMachine(Node):
         else:
             pass
 
+    # 경로 좌우 경계 가까이에 붙은 일부 검출을 제외하고 상태 판단에 쓸 장애물을 보관한다.
+    # 아래 0.22/0.21은 m 단위의 이 버전 필터 기준이다.
     def obstacles_cb(self, data):
         self.perception_count += 1
         if len(data.obstacles) != 0 and self.glb_wpnts is not None and self.num_glb_wpnts > 0:
@@ -210,15 +226,20 @@ class StateMachine(Node):
     def _low_bat(self) -> bool:
         return self.battery_level < self.params.volt_threshold
 
+    # 경로 중심까지의 횡방향 거리 |d|가 복귀 허용 폭보다 작은지 확인한다.
     @property
     def _check_close_to_raceline(self) -> bool:
         return np.abs(self.cur_d) < self.params.gb_ego_width_m  # [m]
 
+    # 이 버전은 회피 경로의 장애물 검사를 여기서 하지 않고 항상 True를 반환한다.
+    # 정적 장애물 우회 경로 생성은 spline_planner가 담당한다는 전제의 구현이다.
     @property
     def _check_ofree(self) -> bool:
         # Static obstacles are planned around by spline_planner; never abort active evasion
         return True
 
+    # 전방 gb_horizon_m 안에서 중심 경로 주변의 장애물이 발견되면 기본 경로가 막혔다고 본다.
+    # s 차이에 트랙 길이 나머지를 적용해 출발선 너머의 장애물도 전방 거리로 계산한다.
     @property
     def _check_gbfree(self) -> bool:
         gb_free = True
@@ -242,6 +263,8 @@ class StateMachine(Node):
                 return True
         return False
 
+    # 회피 경로가 있고 최근 좌우 전환 후 대기 시간이 지났는지 확인한다.
+    # 사용할 수 있으면 마지막 유효 경로를 저장한다. 접근할 때 상태 저장도 수행하는 property다.
     @property
     def _check_availability_splini_wpts(self) -> bool:
         if self.avoidance_wpnts is None:
@@ -259,6 +282,7 @@ class StateMachine(Node):
             self.last_valid_avoidance_wpnts = self.avoidance_wpnts.wpnts.copy()
             return True
 
+    # 저속 추종이 오래 지속될 때 FTG 전환을 판단하는 분기지만, ftg_disabled=True이면 바로 False다.
     @property
     def _check_ftg(self) -> bool:
         threshold = self.params.ftg_timer_sec * self.params.rate_hz
@@ -272,6 +296,8 @@ class StateMachine(Node):
                 self.ftg_counter = 0
             return self.ftg_counter > threshold
 
+    # 가까운 장애물과 현재 경로의 횡방향 거리를 비교하는 보조 판정이다.
+    # 현재 main_loop_callback에는 이 property를 직접 호출해 제동하는 단계가 없다.
     @property
     def _check_emergency_break(self) -> bool:
         emergency_break = False
@@ -295,6 +321,8 @@ class StateMachine(Node):
     ###########
     # HELPERS #
     ###########
+    # 전역 경로를 복사한 뒤 회피 구간의 점만 덮어써 전체 길이의 연결된 경로를 만든다.
+    # 회피 경로가 없으면 전역 경로를 그대로 사용한다.
     def get_splini_wpts(self) -> WpntArray:
         """Obtain the waypoints by fusing those obtained by spliner with the global ones."""
         splini_glob = self.glb_wpnts.copy()
@@ -310,6 +338,7 @@ class StateMachine(Node):
     ###############
     # PUB HELPERS #
     ###############
+    # 선택된 지역 경로를 map 프레임으로 발행하고, 구독자가 있으면 RViz용 점도 만든다.
     def _pub_local_waypoints(self, wpts: WpntArray):
         loc_wpnts = wpts
         loc_wpnts.header.stamp = self.get_clock().now().to_msg()
@@ -346,6 +375,7 @@ class StateMachine(Node):
             loc_markers.markers.append(mrk)
             self.vis_loc_wpnt_pub.publish(loc_markers)
 
+    # 상태를 색으로 표시하는 시각화 함수다. 경로 선택 자체는 state_logic에서 수행한다.
     def visualize_state(self, state: StateType):
         if self.state_marker_pub.get_subscription_count() == 0:
             return
@@ -396,6 +426,7 @@ class StateMachine(Node):
     #############
     # MAIN LOOP #
     #############
+    # 핵심 순서: 다음 상태 결정 → 상태 발행 → 상태에 맞는 경로 선택 → 지역 경로 발행.
     def main_loop_callback(self):
         self.get_logger().debug(f"Current state: {self.state}")
         prev_state = self.state
@@ -414,6 +445,7 @@ class StateMachine(Node):
         self.local_waypoints.wpnts = self.state_logic(self)
         self._pub_local_waypoints(self.local_waypoints)
 
+        # 새 회피 경로를 못 받은 채 TTL이 끝나면 저장 경로를 지워 오래된 회피를 계속 쓰지 않는다.
         if self.params.mode == "head_to_head" and self.params.overtake_mode == "spliner":
             self.splini_ttl_counter -= 1
             if self.splini_ttl_counter <= 0:

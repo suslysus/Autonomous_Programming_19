@@ -20,6 +20,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+# [파일 역할] 지도 서버와 파티클 필터를 함께 실행하는 위치 추정 진입점.
+# 실행 흐름: 지도 YAML 선택 → 지도 서버 활성화 → 설정을 전달해 파티클 필터 실행.
+# 이 파일은 실행 구성을 담당하며, 실제 위치 계산은 particle_filter.py에서 수행한다.
 from launch import LaunchDescription
 from launch_ros.actions import Node
 from launch.substitutions import LaunchConfiguration
@@ -29,6 +32,8 @@ import os
 import yaml
 
 
+# 지정한 지도 폴더에서 원본 SLAM 지도(_orig)를 먼저 찾고, 없으면 일반 지도를 찾는다.
+# 둘 다 지정되지 않았거나 파일이 없으면 localize.yaml에 적힌 기본 지도 이름을 사용한다.
 def resolve_map(map_path, map_name, localize_config):
     """Pick the map yaml the localisation should run against.
 
@@ -48,11 +53,13 @@ def resolve_map(map_path, map_name, localize_config):
     return os.path.join(get_package_share_directory('particle_filter'), 'maps', name + '.yaml')
 
 
+# LaunchConfiguration 값은 실행 시점에 확정되므로 context에서 문자열로 꺼내 처리한다.
 def setup(context, *args, **kwargs):
     get = lambda key: LaunchConfiguration(key).perform(context)
     map_yaml = resolve_map(get('map_path'), get('map_name'), get('localize_config'))
     print(f'[localize_launch] localising against {map_yaml}')
 
+    # lifecycle_manager가 map_server를 자동 활성화하고, 필터는 그 서버에서 지도를 받는다.
     return [
         Node(
             package='nav2_lifecycle_manager',
@@ -83,6 +90,8 @@ def setup(context, *args, **kwargs):
     ]
 
 
+# 외부 launch에서 바꿀 수 있는 설정 파일·지도 폴더·지도 이름을 실행 인자로 선언한다.
+# OpaqueFunction은 인자 해석이 가능한 실행 시점에 위 setup 함수를 호출한다.
 def generate_launch_description():
     localize_config = os.path.join(
         get_package_share_directory('particle_filter'),

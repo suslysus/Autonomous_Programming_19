@@ -1,3 +1,7 @@
+// [파일 역할] LiDAR 거리 배열에서 장애물 후보를 검출하는 C++ ROS 노드.
+// 흐름: /scan → 점 묶음(클러스터) 분리 → PCA로 중심/방향/두께 추정 → 트랙 경계 필터.
+// 결과는 /perception/detection/raw_obstacles로 보내 tracking.py에서 시간에 따라 추적한다.
+// 좌표: 스캔 프레임(x,y) → TF로 map(x,y) → 경로 기준 Frenet(s,d).
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp/executors/multi_threaded_executor.hpp>
 #include <rcl_interfaces/msg/set_parameters_result.hpp>
@@ -34,12 +38,14 @@
 
 using std::placeholders::_1;
 
+// 한 스캔에서 얻은 중심(cx,cy), 대표 크기(size), 방향(theta), 임시 ID를 담는다.
 struct Obstacle {
   float cx{0}, cy{0}, size{0}, theta{0};
   int id{-1};
 };
 
 // ---------- helpers ----------
+// 폐회로 트랙의 거리 차이를 트랙 길이 절반 이내의 부호 있는 값으로 접는다.
 static inline float normalize_s(float x, float track_len) {
   float m = std::fmod(x, track_len);
   if (m < 0) m += track_len;
@@ -80,6 +86,7 @@ public:
     sigma_ = this->get_parameter("sigma").as_double();
     min_2_points_dist_ = this->get_parameter("min_2_points_dist").as_double();
 
+    // min_obs_size는 클러스터의 최소 점 개수, max_obs_size는 추정 크기의 상한(m)이다.
     min_obs_size_ = this->declare_parameter<int>("min_obs_size", 10);
     max_obs_size_ = this->declare_parameter<double>("max_obs_size", 0.5);
     max_viewing_distance_ = this->declare_parameter<double>("max_viewing_distance", 9.0);
@@ -115,6 +122,7 @@ public:
 
 private:
   // ---- 콜백들 ----
+  // 스캔 각도 구성이 달라질 때만 삼각함수 표를 다시 만들어 반복 계산을 줄인다.
   void scan_cb(const sensor_msgs::msg::LaserScan::SharedPtr msg) {
     scan_ = msg;
     const int n = (int)msg->ranges.size();
@@ -131,6 +139,7 @@ private:
     }
   }
 
+  // 전역 경로로 좌표 변환기와 좌우 경계 폭을 준비한다. 경계 폭은 안쪽 여유만큼 줄인다.
   void path_cb(const f110_msgs::msg::WpntArray::SharedPtr msg) {
     if (!msg || msg->wpnts.empty()) return;
 
@@ -210,6 +219,7 @@ private:
   }
 
   // ---- 메인 루프 ----
+  // 같은 시각의 스캔은 한 번만 처리하고, 스캔 시각의 TF를 우선 사용해 좌표를 맞춘다.
   void loop() {
     if (!converter_ready_ || !scan_) return;
 
@@ -256,12 +266,15 @@ private:
       }
     }
 
+    // 검출의 세 단계다. 여기서 얻는 ID는 프레임마다 다시 붙이며 지속 ID는 추적 노드가 관리한다.
     const auto clusters = segment_laser_points_(scan_, tr);
     auto obstacles = fit_obstacles_pca_(clusters, tr);
     filter_and_publish_(obstacles);
   }
 
   // ---- 구현 세부 ----
+  // 인접 빔 사이의 실제 점 간 거리가 거리·각도·센서 잡음으로 정한 문턱을 넘으면 분리한다.
+  // 유효한 점 수가 min_obs_size 이상인 묶음만 장애물 후보로 넘긴다.
   std::vector<Eigen::MatrixXf> segment_laser_points_(
       const sensor_msgs::msg::LaserScan::SharedPtr& scan,
       const std::optional<geometry_msgs::msg::TransformStamped>& /*tr*/) {
@@ -325,6 +338,8 @@ private:
   }
 
   // PCA로 중심/방향/두께 추정 + TF(map)
+  // PCA는 점군의 공분산 고유벡터로 긴 방향과 짧은 방향을 찾는 방법이다.
+  // 이 구현은 짧은 축의 길이를 대표 크기로 쓰고, 중심과 방향을 TF로 지도 좌표에 옮긴다.
   std::vector<Obstacle> fit_obstacles_pca_(
       const std::vector<Eigen::MatrixXf>& clusters,
       const std::optional<geometry_msgs::msg::TransformStamped>& tr) {
@@ -336,6 +351,7 @@ private:
     Eigen::Vector2f t2 = Eigen::Vector2f::Zero();
     float yaw = 0.f;
 
+    // TF를 끝내 얻지 못한 경우에는 초기값인 단위 회전/이동 0을 그대로 쓰는 현재 구현이다.
     if (tr) {
       const auto &q = tr->transform.rotation;
       tf2::Quaternion tq(q.x,q.y,q.z,q.w);
@@ -393,6 +409,7 @@ private:
   }
 
   // 트랙 내부 판단 + 메시지 퍼블리시
+  // 크기가 너무 크거나 트랙 밖으로 판정한 후보를 제거하고, s/d 범위를 가진 메시지로 만든다.
   void filter_and_publish_(std::vector<Obstacle>& obs) {
     if (!converter_) return;
 
@@ -415,6 +432,7 @@ private:
     f110_msgs::msg::ObstacleArray arr;
     arr.header.stamp = scan_->header.stamp; 
     arr.header.frame_id = "map";
+    // 빈 검출도 발행해 추적 노드가 이번 스캔에 대상이 없었다는 것을 알 수 있게 한다.
     if (kept.empty()) { 
       raw_obstacles_pub_->publish(arr); 
       if (obstacles_marker_pub_->get_subscription_count() > 0) {
@@ -448,6 +466,7 @@ private:
     }
   }
 
+  // 후보 중심의 s/d를 구해 거리 조건과 해당 경로 지점의 좌우 경계 폭을 확인한다.
   bool laser_point_on_track_(float x, float y) {
     if (!converter_ready_ || s_array_.empty() || !converter_) return false;
 
@@ -472,6 +491,7 @@ private:
     // return true;
   }
 
+  // 이전 마커를 지운 뒤 검출 후보를 지도 좌표의 상자로 표시한다. 판단용 메시지와 별개다.
   void publish_markers_(const std::vector<Obstacle>& kept) {
     visualization_msgs::msg::MarkerArray arr;
     // clear
@@ -499,6 +519,7 @@ private:
   }
 
   // ---- 동적 파라미터 ----
+  // 실행 중 검출 기준 변경을 반영한다. 경계 여유 변경은 아래 기존 배열에 차감하는 방식이다.
   rcl_interfaces::msg::SetParametersResult
   on_set_params(const std::vector<rclcpp::Parameter>& params) {
     bool need_update_bounds=false;

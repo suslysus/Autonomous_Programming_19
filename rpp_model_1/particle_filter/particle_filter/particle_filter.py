@@ -20,6 +20,10 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+# [파일 역할] 지도, LiDAR, 오도메트리를 결합하는 몬테카를로 위치 추정(MCL) 노드.
+# 입자 하나는 차량 자세 후보 [x(m), y(m), theta(rad)]이며, 가중치는 후보의 신뢰도다.
+# 흐름: 오도메트리 수신 → 입자 재추출 → 이동 예측 → 지도/스캔 비교 → 자세 추정·발행.
+# LiDAR 콜백은 관측을 저장하고, 실제 필터 갱신은 odomCB → update → MCL 순으로 진행한다.
 # ros2 python
 import rclpy
 from rclpy.node import Node
@@ -65,6 +69,8 @@ class ParticleFiler(Node):
     def __init__(self):
         super().__init__('particle_filter')
 
+        # 입자 수·스캔 간격·센서 오차·이동 오차는 launch에서 전달한 ROS 파라미터로 읽는다.
+        # max_particles와 angle_step은 정확도뿐 아니라 한 번 갱신하는 계산량에도 영향을 준다.
         # declare parameters
         self.declare_parameter('angle_step')
         self.declare_parameter('max_particles')
@@ -140,6 +146,7 @@ class ParticleFiler(Node):
         self.tiled_angles = None
         self.sensor_model_table = None
 
+        # particles의 크기는 N×3, weights의 크기는 N이며 처음에는 모두 같은 확률로 둔다.
         # particle poses and weights
         self.inferred_pose = None
         self.particle_indices = np.arange(self.MAX_PARTICLES)
@@ -200,6 +207,7 @@ class ParticleFiler(Node):
 
         self.get_logger().info('Finished initializing, waiting on messages...')
 
+    # 점유 격자 지도를 받아 가상 레이저 거리 계산기와 입자를 놓을 수 있는 빈 공간을 준비한다.
     def get_omap(self):
         '''
         Fetch the occupancy grid map from the map_server instance, and initialize the correct
@@ -215,6 +223,7 @@ class ParticleFiler(Node):
         self.map_info = map_msg.info
 
         oMap = range_libc.PyOMap(map_msg)
+        # 지도 해상도는 m/칸이므로 센서 모델용 최대 거리를 격자 칸 수로 환산한다.
         self.MAX_RANGE_PX = int(self.MAX_RANGE_METERS / self.map_info.resolution)
 
         # initialize range method
@@ -242,6 +251,8 @@ class ParticleFiler(Node):
         self.permissible_region[array_255==0] = 1
         self.map_initialized = True
 
+    # 추정 자세를 TF(map → laser)로 발행하고, publish_odom 설정에 따라 /pf/pose/odom도 발행한다.
+    # 프레임 이름은 아래 header.frame_id와 child_frame_id에 실제로 지정된 값을 따른다.
     def publish_tf(self, pose, stamp=None):
         ''' Publish a tf for the car. This tells ROS where the car is with respect to the map. '''
         if stamp == None:
@@ -278,6 +289,7 @@ class ParticleFiler(Node):
         
         return
 
+    # RViz용 추정 위치·입자·가상 스캔을 발행한다. 주행 판단과 구분되는 시각화 단계다.
     def visualize(self):
         '''
         Publish various visualization messages.
@@ -335,6 +347,7 @@ class ParticleFiler(Node):
         ls.ranges = ranges.tolist()
         self.pub_fake_scan.publish(ls)
 
+    # LiDAR 빔을 angle_step 간격으로 줄여 저장한다. 여기서는 MCL을 직접 실행하지 않는다.
     def lidarCB(self, msg):
         '''
         Initializes reused buffers, and stores the relevant laser scanner data for later use.
@@ -353,6 +366,8 @@ class ParticleFiler(Node):
         self.downsampled_ranges = r
         self.lidar_initialized = True
 
+    # 연속 오도메트리의 차이를 이전 차량 방향 기준의 이동량 [dx, dy, dtheta]로 바꾼다.
+    # 이 첫 버전의 dtheta는 아래처럼 각도의 단순 차이며 ±pi 경계 보정은 포함하지 않는다.
     def odomCB(self, msg):
         '''
         Store deltas between consecutive odometry messages in the coordinate space of the car.
@@ -381,6 +396,7 @@ class ParticleFiler(Node):
             self.get_logger().info('...Received first Odometry message')
             self.last_pose = pose
 
+            # 첫 수신 때는 시작 자세를 sx/sy/stheta → 시뮬레이터 YAML → 수신 자세 순으로 찾는다.
             init_x, init_y, init_th = None, None, None
             try:
                 if self.has_parameter('sx'):
@@ -420,6 +436,7 @@ class ParticleFiler(Node):
         # this topic is slower than lidar, so update every time we receive a message
         self.update()
 
+    # 조이스틱 재설정 버튼을 누르면 마지막 추정 자세 주변으로 입자를 다시 분산시킨다.
     def reset_pose(self, msg):
         '''
         Receive joy messages from joy node and initialize the particle distribution with last inferred_pose.
@@ -435,6 +452,7 @@ class ParticleFiler(Node):
             self.particles[:,2] = self.inferred_pose[2] + np.random.normal(loc=0.0,scale=0.4,size=self.MAX_PARTICLES)
             self.state_lock.release()
     
+    # RViz의 자세 지정은 주변 초기화, 점 클릭은 지도 전체 빈 공간 초기화로 처리한다.
     def clicked_pose(self, msg):
         '''
         Receive pose messages from RViz and initialize the particle distribution in response.
@@ -444,6 +462,7 @@ class ParticleFiler(Node):
         elif isinstance(msg, PoseWithCovarianceStamped):
             self.initialize_particles_pose(msg.pose.pose)
 
+    # 주어진 자세 주변에 가우시안 잡음을 더해 초기 위치의 불확실성을 입자 분포로 표현한다.
     def initialize_particles_pose(self, pose):
         '''
         Initialize particles in the general region of the provided pose.
@@ -457,6 +476,7 @@ class ParticleFiler(Node):
         self.particles[:,2] = Utils.quaternion_to_angle(pose.orientation) + np.random.normal(loc=0.0,scale=0.4,size=self.MAX_PARTICLES)
         self.state_lock.release()
 
+    # 시작 위치를 모를 때는 지도에서 점유 값이 0인 셀에 입자를 무작위로 뿌린다.
     def initialize_global(self):
         '''
         Spread the particle distribution over the permissible region of the state space.
@@ -477,6 +497,8 @@ class ParticleFiler(Node):
         self.weights[:] = 1.0 / self.MAX_PARTICLES
         self.state_lock.release()
 
+    # P(실측 거리 r | 지도에서 예상한 거리 d)를 표로 미리 계산해 반복 계산을 줄인다.
+    # 표는 정상 반사·예상보다 짧은 반사·최대 거리 오류·무작위 측정의 혼합 모델이다.
     def precompute_sensor_model(self):
         '''
         Generate and store a table which represents the sensor model. For each discrete computed
@@ -530,6 +552,8 @@ class ParticleFiler(Node):
         if self.RANGELIB_VAR > 0:
             self.range_method.set_sensor_model(self.sensor_model_table)
 
+    # 차량 기준 이동량을 각 입자의 방향으로 회전해 지도 좌표에 더하고 이동 오차를 섞는다.
+    # NumPy 배열 연산으로 모든 입자를 한꺼번에 갱신한다.
     def motion_model(self, proposal_dist, action):
         '''
         The motion model applies the odometry to the particle distribution. Since there the odometry
@@ -557,6 +581,8 @@ class ParticleFiler(Node):
         proposal_dist[:,1] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_Y,size=self.MAX_PARTICLES)
         proposal_dist[:,2] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_THETA,size=self.MAX_PARTICLES)
 
+    # 각 후보 자세에서 지도상 가상 스캔을 만들고 실제 스캔과 비교해 가중치를 계산한다.
+    # RANGELIB_VAR는 계산 경로를 선택하며, squash는 특정 후보로 확률이 과도하게 몰리는 것을 완화한다.
     def sensor_model(self, proposal_dist, obs, weights):
         '''
         This function computes a probablistic weight for each particle in the proposal distribution.
@@ -661,6 +687,8 @@ class ParticleFiler(Node):
         else:
             self.get_logger().info('PLEASE SET rangelib_variant PARAM to 0-4')
 
+    # 한 번의 MCL 갱신: a는 오도메트리 이동량, o는 간격을 줄인 LiDAR 관측이다.
+    # 이전 가중치로 재추출한 뒤 이동 예측·센서 평가·확률 정규화를 수행한다.
     def MCL(self, a, o):
         '''
         Performs one step of Monte Carlo Localization.
@@ -690,6 +718,7 @@ class ParticleFiler(Node):
             t_sensor = time.time()
 
         # -------------------- normalize weights (robust) --------------------
+        # NaN·무한대·음수 가중치를 제거한다. 유효한 합이 없으면 균등 분포로 복구한다.
         np.nan_to_num(self.weights, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
         np.maximum(self.weights, 0.0, out=self.weights)
         wsum = float(np.sum(self.weights))
@@ -714,10 +743,13 @@ class ParticleFiler(Node):
         # save the particles
         self.particles = proposal_distribution
     
+    # 이 첫 버전은 x, y, theta 모두 일반 가중 평균을 사용한다.
+    # 방향각은 ±pi가 이어지는 값이지만 여기에는 sin/cos 기반 원형 평균이 아직 없다.
     def expected_pose(self):
         # returns the expected value of the pose given the particle distribution
         return np.dot(self.particles.transpose(), self.weights)
 
+    # 지도·스캔·오도메트리가 준비된 경우에만 실행하며, 잠금으로 입자 상태의 동시 수정을 막는다.
     def update(self):
         '''
         Apply the MCL function to update particle filter state. 
@@ -743,6 +775,7 @@ class ParticleFiler(Node):
                 # compute the expected value of the robot pose
                 self.inferred_pose = self.expected_pose()
                 # laser to base_link
+                # 추정 좌표에 센서와 차체 사이의 전후 거리 0.27 m를 차량 방향에 맞춰 보정한다.
                 self.inferred_pose[0] = self.inferred_pose[0] - 0.27 * np.cos(self.inferred_pose[2])
                 self.inferred_pose[1] = self.inferred_pose[1] - 0.27 * np.sin(self.inferred_pose[2])
                 self.state_lock.release()

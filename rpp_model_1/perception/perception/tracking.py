@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+# [파일 역할] 검출된 장애물을 시간에 따라 연결하고 정적/동적 여부와 위치·속도를 추정한다.
+# 입력: /perception/detection/raw_obstacles, 차량 위치, 전역 경로, /scan.
+# 출력: /perception/obstacles(상태 머신·플래너용), 별도 원시 장애물 및 RViz 마커.
+# s는 경로를 따라간 거리(m), d는 경로에서 옆으로 벗어난 거리(m)인 Frenet 좌표다.
+# 구조: ObstacleSD(측정 이력·분류), Opponent_state(동적 대상 필터), StaticDynamic(ROS 노드).
 from __future__ import annotations
 
 import math
@@ -27,6 +32,7 @@ from visualization_msgs.msg import Marker, MarkerArray
 from frenet_conversion.frenet_converter import FrenetConverter
 from tf_transformations import euler_from_quaternion
 
+# 폐회로 트랙에서 출발선 앞뒤의 차이가 한 바퀴 거리로 튀지 않도록 절반 길이 범위로 접는다.
 def normalize_s(s: float, track_length: float) -> float:
     """Normalizes S coordinate around the track length.
     """
@@ -37,6 +43,7 @@ def normalize_s(s: float, track_length: float) -> float:
     return new_s
 
 
+# 동적 대상 한 개를 추정하는 필터다. 여러 ObstacleSD 이력과 별도로 인스턴스 하나를 사용한다.
 class Opponent_state:
     """
     This class implements the opponent with a kalman filter
@@ -83,6 +90,9 @@ class Opponent_state:
         # - A target position in the d direction that bring it back to 0
         #---------------------------------------------------------------
 
+        # 상태는 [s, v_s, d, v_d]이며 F는 위치에 속도×dt를 더하는 등속도 예측 모델이다.
+        # Q는 예측 오차, R은 관측 오차, P는 현재 추정 불확실성이다.
+        # 아래 update에서는 위치 차분으로 구한 속도까지 포함한 4성분 관측을 전달한다.
         self.dynamic_kf = EKF(dim_x=4, dim_z=2)
         self.dynamic_kf.F = np.array([[1., Opponent_state.dt, 0., 0.],
                                       [0., 1, 0, 0.],
@@ -105,6 +115,7 @@ class Opponent_state:
         self.vd_filt = np.zeros(filter_length)
 
     # --- defining some utility functions ---
+    # 관측과 예측의 s 차이에는 트랙의 주기성을 반영한다.
     def residual_h(a,b):
         y = a-b
         y[0] = normalize_s(y[0],Opponent_state.track_length)
@@ -117,6 +128,7 @@ class Opponent_state:
         return np.array([normalize_s(x[0],
                          Opponent_state.track_length),x[1], x[2], x[3]])
 
+    # 관측을 잃었을 때 사용할 목표 속도를 전역 경로 속도의 일정 비율로 정한다.
     def target_velocity(self) :
         idx_closest_waypoint =  int((self.dynamic_kf.x[0]*10)%Opponent_state.track_length)
         return Opponent_state.ratio_to_glob_path*Opponent_state.waypoints[idx_closest_waypoint].vx_mps
@@ -126,6 +138,8 @@ class Opponent_state:
     #     functions for the kalman filter 
     # ---------------------------------------
 
+    # 다음 자세를 예측하면서 d와 v_d가 0으로 돌아오도록 보정한다.
+    # useTargetVel이 켜진 경우에만 경로 기반 목표 종방향 속도 보정도 적용한다.
     def predict (self):
         if self.useTargetVel:
             self.dynamic_kf.predict(u=[0,Opponent_state.P_vs*(self.target_velocity()-self.dynamic_kf.x[1]),
@@ -135,6 +149,8 @@ class Opponent_state:
                                    -Opponent_state.P_d*self.dynamic_kf.x[2],-Opponent_state.P_vd*self.dynamic_kf.x[3]])
         self.dynamic_kf.x[0] = normalize_s(self.dynamic_kf.x[0],Opponent_state.track_length)
 
+    # 최근 s 차분 두 개를 2:1로 섞어 v_s를 구하고, d 차분으로 v_d를 구해 필터를 보정한다.
+    # 종방향 속도가 (-1, 8) m/s 범위를 벗어나면 해당 동적 추정을 초기화 상태로 되돌린다.
     def update(self, tracked_obstacle: ObstacleSD):
 
         vs = ((2/3 * (tracked_obstacle.measurments_s[-1] - tracked_obstacle.measurments_s[-2])*self.rate) 
@@ -182,6 +198,7 @@ class Opponent_state:
 # ---------------------------------------------------------------- 
 # create a class to define what are the properties of an obstacle
 # ----------------------------------------------------------------
+# 장애물별 ID, s/d 관측 이력, 평균, 분류 투표, 남은 유지 횟수(TTL)를 보관한다.
 class ObstacleSD:
     """
     This Class implements the propoerties of the static/dynamic obstacles
@@ -211,6 +228,8 @@ class ObstacleSD:
         self.nb_detection = 0
         self.isVisible = isVisible
 
+    # d는 일반 누적 평균, s는 트랙을 원으로 보고 sin/cos 평균을 구한다.
+    # 예를 들어 트랙 끝과 시작점의 관측을 평균 내도 트랙 중간으로 잘못 이동하지 않게 한다.
     def update_mean(self,track_length):
         if (self.nb_meas == 0):
             self.mean = [self.measurments_s[-1],self.measurments_d[-1]]
@@ -237,6 +256,7 @@ class ObstacleSD:
             mean_s = mean_angle*track_length/2/math.pi
             self.mean[0] = mean_s if mean_s>=0 else mean_s+track_length
 
+    # s의 표준편차도 출발선 경계를 감안한 거리 차이로 계산한다.
     def std_s (self,track_length):
         sum = 0
         mean_s = self.mean[0]
@@ -247,6 +267,8 @@ class ObstacleSD:
     def std_d (self):
         return np.std(self.measurments_d)
 
+    # 관측이 충분히 쌓인 뒤 위치 분산이 작은지 투표해 정적 여부를 정한다.
+    # staticFlag=None은 미확정, True는 정적, False는 동적 분류를 뜻한다.
     def isStatic(self,track_length):
         # --- get a representative data set for the obstacle ---
         if self.nb_meas > ObstacleSD.min_nb_meas:
@@ -263,6 +285,7 @@ class ObstacleSD:
         else:
             self.staticFlag = None
 
+# 검출 메시지 수신 → 기존 ID와 연결 → 이력/필터 갱신 → 유지 시간 관리 → 결과 발행.
 class StaticDynamic(Node):
     """
     This class implements a ROS node that classifies an publishes obstacles.
@@ -315,6 +338,7 @@ class StaticDynamic(Node):
             description="obstacles with bigger variance are not published"))
 
         # dyn params sub
+        # TTL은 초가 아니라 갱신 루프 횟수다. 관측 누락 시 줄어들고 재검출 시 다시 채워진다.
         Opponent_state.ttl = 40
         # Opponent_state.ttl = 70
         # Opponent_state.ratio_to_glob_path = 0.6
@@ -346,7 +370,9 @@ class StaticDynamic(Node):
 
         # 정적장애물에 대한 로직이 추가로 필요할 때 true로 변경 (일단은 동적 장애물에 대한 로직만 필요하다고 판단하여 false로 설정)
         # self.publish_static = True
+        # 이 버전의 실제 기본값은 정적 장애물 발행을 켠 상태다.
         self.publish_static = True
+        # 정적 장애물도 다시 안 보이면 TTL을 줄여 과거 검출이 계속 남는 현상을 줄인다.
         self.noMemoryMode = True
 
         # ------------ Variables ------------
@@ -507,6 +533,7 @@ class StaticDynamic(Node):
             params.append(param)
         return params
 
+    # 동적 필터 예측 → 검출과 이력 연결/갱신 → 장애물 메시지와 마커 발행 순으로 실행한다.
     def loop(self):
         """Performs the main logic loop.
         """
@@ -531,6 +558,7 @@ class StaticDynamic(Node):
 
     # ------------ Callbacks ------------
     
+    # ROS 파라미터가 바뀌면 TTL·분류 기준·발행 옵션을 실행 중인 객체에 반영한다.
     def dyn_param_cb(self, params: List[Parameter]):
         """
         Notices the change in the parameters and alters the tracking params accordingly
@@ -574,12 +602,14 @@ class StaticDynamic(Node):
         
         return SetParametersResult(successful=True)
 
+    # 검출 결과와 그 스캔 시각을 저장한다. ID 연결과 추정은 주기 루프의 update에서 수행한다.
     def obstacleCallback(self, data: ObstacleArray) -> None:
         """Populates the meas_obstacles and current_stamp member variables with data from the ObstacleArray.
         """
         self.meas_obstacles = data.obstacles  # type: ignore
         self.current_stamp = data.header.stamp
 
+    # 첫 전역 경로로 트랙 길이와 Cartesian(x,y) ↔ Frenet(s,d) 변환기를 준비한다.
     def pathCallback(self, data: WpntArray) -> None:
         """Updates the track bounds variables.
 
@@ -606,12 +636,14 @@ class StaticDynamic(Node):
 
         self._initialized_track_bounds = True
 
+    # 자차 s는 전후 관계와 랩 경계 판단에 사용한다.
     def carStateCallback(self, data: Odometry) -> None:
         """Update the car S state."""
         self.car_s = data.pose.pose.position.x
         if self.last_car_s is None:
             self.last_car_s = data.pose.pose.position.x
 
+    # 자차의 지도 좌표와 방향 벡터는 장애물이 실제 시야 안에 있는지 검사할 때 사용한다.
     def carStateGlobCallback(self, data: Odometry) -> None:
         """Update the car state in Cartesian coordinates."""
         self.car_position = np.array(
@@ -624,6 +656,7 @@ class StaticDynamic(Node):
 
         self.car_orientation = np.array([np.cos(car_yaw), np.sin(car_yaw)])
 
+    # 장애물 방향의 빔 거리와 비교해 다른 물체에 가려졌는지 판단할 수 있도록 저장한다.
     def scansCallback(self, data: LaserScan) -> None:
         '''Get the latest range data from the lidar.'''
         self.scans = data.ranges    # type: ignore
@@ -632,6 +665,7 @@ class StaticDynamic(Node):
         self.scan_increment = data.angle_increment
 
     # ------------ Logic Functions ------------
+    # 기존 이력과 새 측정치를 연결하고, 못 찾은 이력의 TTL을 줄이며 새 장애물에는 ID를 부여한다.
     def update(self):
         """update tracked obstacles, add new obstacles and remove unecessary
         """
@@ -683,6 +717,7 @@ class StaticDynamic(Node):
                         self.initialize_dynamic_obstacle(tracked_obstacle)
 
                 # This obstacle is assigned. Remove it from further computation.
+                # 같은 검출 하나가 여러 기존 ID에 중복 연결되지 않도록 후보 목록에서 제거한다.
                 meas_obstacles_copy.remove(meas_obstacle)
 
             else:
@@ -745,6 +780,7 @@ class StaticDynamic(Node):
 
     # ------------ Utility Functions ------------
 
+    # s가 트랙 길이 절반 이상 뒤로 뛰면 한 바퀴를 돈 것으로 보고 이전 랩의 이력을 정리한다.
     def lap_update(self, car_s: float) -> None:
         """Updates the lap counter by observing the change in the car's S position.
 
@@ -764,6 +800,7 @@ class StaticDynamic(Node):
 
         self.last_car_s = car_s
 
+    # 거리 문턱 안의 측정 후보를 모은다. 이 함수의 거리는 s/d 값에 대한 일반 유클리드 거리다.
     def get_closest_pos(self, max_dist: float, obstacle_position: Tuple[float, float], meas_obstacles_copy: List[Obstacle]) -> Tuple[List[Obstacle], List[float]]:
         """Among all obstacles in the query list meas_obstacles_copy, return all that are less than max_dist from obstacle_position.
 
@@ -793,6 +830,8 @@ class StaticDynamic(Node):
 
         return potential_obs, dists
 
+    # 정적 대상은 이력 평균, 동적 대상은 필터 예측 위치 주변에서 가장 가까운 관측을 찾는다.
+    # 동적 예측에서 실패하면 이력 평균 위치로 한 번 더 연결을 시도한다.
     def verify_position(self, obstacle: ObstacleSD, meas_obstacles_copy: List[Obstacle]) -> Optional[Obstacle]:
         """
         Among all the measured obstacles, checks if there is at least one that is witin a distance threshold
@@ -831,6 +870,7 @@ class StaticDynamic(Node):
 
         return None
 
+    # 지도 기준 상대 위치를 자차 좌표계로 회전하고 atan2로 장애물의 방위각(rad)을 구한다.
     def angle_to_obs(self, vec_to_obstacle: np.array, car_orientation: np.array) -> float:
         """Given the vector from car to obstacle in map frame and the car's orientation, return the angle of the obstacle
         in car frame in RADIANS.
@@ -849,6 +889,7 @@ class StaticDynamic(Node):
 
         return np.arctan2(vec_to_obs_rot[1], vec_to_obs_rot[0])
 
+    # 연결된 측정의 위치·크기를 이력에 추가하고, 평균/정적 분류를 갱신하고 TTL을 복원한다.
     def update_tracked_obstacle(self, tracked_obstacle: ObstacleSD, meas_obstacle: Obstacle) -> ObstacleSD:
         """Calls update methods on the tracked obstacle based on the observations from meas_obstacle.
 
@@ -879,6 +920,7 @@ class StaticDynamic(Node):
 
         return tracked_obstacle
 
+    # 동적으로 분류된 대상의 최근 위치와 위치 차분 속도로 필터 상태를 초기화한다.
     def initialize_dynamic_obstacle(self, tracked_obstacle: ObstacleSD):
         """Initializes the opponent_obstacle variable as a Dynamic obstacle.
 
@@ -902,6 +944,7 @@ class StaticDynamic(Node):
         self.opponent_obstacle.avg_vs = 0
         self.opponent_obstacle.vs_list = []
 
+    # 출발선 경계를 감안한 상대 s로 전방 여부를 판단한다. 약간 뒤에 있는 대상도 통과 중에는 유지한다.
     def check_in_front(self, tracked_obstacle: ObstacleSD, car_s: float) -> bool:
         """Check if tracked_obstacle is indeed in front or currently being passed/cleared by the car.
         """
@@ -932,6 +975,8 @@ class StaticDynamic(Node):
 
         return distance_obs_car
 
+    # 장애물 방향의 주변 LiDAR 빔이 더 먼 곳을 보고 있으면 가려지지 않은 위치로 판단한다.
+    # 시야 밖이거나 더 가까운 물체에 가려졌다면 False를 반환한다.
     def check_in_field_of_view(self, vec_car_to_obs: np.array, car_orientation_copy: np.array) -> bool:
         """
         Checks if an obstacle is in the field of view by checking the corresponding lidar beams.
@@ -977,6 +1022,7 @@ class StaticDynamic(Node):
         marker.action = Marker.DELETEALL
         return MarkerArray(markers=[marker])
 
+    # RViz 표시: 미확정은 자홍색, 정적은 초록색, 동적 필터 대상은 빨간색으로 구분한다.
     def publish_Marker(self) -> None:
         """Publishes perception markers for visualization purposes."""
 
@@ -1078,6 +1124,8 @@ class StaticDynamic(Node):
         self.static_dynamic_marker_pub.publish(self.clearmarkers())
         self.static_dynamic_marker_pub.publish(markers_array)
 
+    # 정적/미확정은 관측 이력으로, 동적은 필터 상태로 메시지를 구성한다.
+    # 동적 대상은 전방 범위와 s 위치 분산(var_pub) 조건을 만족할 때 최종 결과에 포함한다.
     def publishObstacles(self):
         """Publishes all collated obstacles
         """
