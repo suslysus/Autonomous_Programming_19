@@ -1,0 +1,46 @@
+controller:
+  ros__parameters:
+    t_clip_min: 0.1
+    t_clip_max: 6.0
+    # m_l1: 0.583
+    # q_l1: -0.167
+    m_l1: 0.55
+    q_l1: 0.04
+    speed_lookahead: 0.05
+    lat_err_coeff: 0.08
+    # acc_scaler_for_steer_safe: 1.2
+    # dec_scaler_for_steer_safe: 0.9 
+    # acc_scaler_for_steer_aggressive: 1.1
+    acc_scaler_for_steer: 1.0
+    dec_scaler_for_steer: 1.0   
+    # start_scale_speed: 7.0
+    # end_scale_speed: 8.0
+
+    start_scale_speed: 5.5
+    end_scale_speed: 7.0
+    downscale_factor: 0.05
+
+    # increasing this to 0.20 AT MOST can make the car faster on the laptime but cut more corners
+    speed_lookahead_for_steer: 0.0 # safe/agg 0.0/0.175
+
+    ## Acceleration Based Velocity Controller Parameters
+    vel_accel_mode: False
+    # vel_ctr_p_gain: 8.0
+    vel_ctr_p_gain: 8.0
+    vel_ctr_i_gain: 0.0
+    vel_ctr_d_gain: 0.5
+    
+    ## Trailing Controller Parameters
+    allow_accel_trailing: False
+    trailing_mode: True #True = Distance, False = Time
+    prioritize_dyn: True
+    trailing_gap: 1.5 # Distance in meters or gap in seconds, depending on mode
+    # trailing_p_gain: 1.0
+    trailing_p_gain: 0.3
+    trailing_i_gain: 0.0
+    trailing_d_gain: 0.2
+    blind_trailing_speed: 1.2
+
+    trailing_to_gbtrack_speed_scale: 0.90 # trailing to gbtrack 상태에서 속도 스케일링 계수 (0.0~1.0) -> speed_scale.yaml의 speed scale이 적용된 값에 이 값이 추가 적용되는 것
+
+
