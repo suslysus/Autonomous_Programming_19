@@ -238,18 +238,26 @@ PP_Controller::calc_L1_point(double lateral_error) {
   }
 
   const bool is_overtake = (state_.find("OVERTAKE") != std::string::npos);
-  const double eff_m_l1 = is_overtake ? (m_l1 * 0.70) : m_l1;
+  const double eff_m_l1 = is_overtake ? (m_l1 * 0.80) : m_l1;
   double L1_distance = q_l1 + speed_now_ * eff_m_l1;
 
-  const double k_curv = is_overtake ? 0.90 : 0.35;
+  // Smooth lookahead on straight/gentle evasion (eliminates wobble),
+  // while still tightening L1 on high-curvature chicanes/hairpins so PP doesn't cut corners.
+  const double k_curv = is_overtake ? ((curvature_waypoints_ > 0.55) ? 0.85 : 0.45) : 0.35;
   const double curv_reg_factor = 1.0 / (1.0 + k_curv * curvature_waypoints_);
-  const double min_reg = is_overtake ? 0.35 : 0.45;
+  const double min_reg = is_overtake ? ((curvature_waypoints_ > 0.55) ? 0.38 : 0.55) : 0.45;
   L1_distance *= clip(curv_reg_factor, min_reg, 1.0);
 
   if (is_overtake) {
-    const double spd_bound = 0.14 + 0.08 * speed_now_;
-    const double lower_bound = clip(spd_bound, 0.20, 0.40);
-    L1_distance = clip(L1_distance, lower_bound, t_clip_max);
+    if (curvature_waypoints_ > 0.55) {
+      const double spd_bound = 0.20 + 0.08 * speed_now_;
+      const double lower_bound = clip(spd_bound, 0.26, 0.45);
+      L1_distance = clip(L1_distance, lower_bound, t_clip_max);
+    } else {
+      const double spd_bound = 0.32 + 0.10 * speed_now_;
+      const double lower_bound = std::max(clip(spd_bound, 0.38, 0.65), 1.10 * std::abs(lateral_error));
+      L1_distance = clip(L1_distance, lower_bound, t_clip_max);
+    }
   } else {
     const double lower_bound = std::max(t_clip_min, std::sqrt(2.0)*std::abs(lateral_error));
     L1_distance = clip(L1_distance, lower_bound, t_clip_max);
