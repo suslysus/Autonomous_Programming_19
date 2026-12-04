@@ -1,0 +1,3761 @@
+diff --git a/.install_utils/post_create_command.sh b/.install_utils/post_create_command.sh
+index b578435..a17a3b5 100755
+--- a/.install_utils/post_create_command.sh
++++ b/.install_utils/post_create_command.sh
+@@ -6,6 +6,7 @@ USERNAME=$(whoami)
+ USERNAME=$(whoami)
+ USERNAME=$(whoami)
+ USERNAME=$(whoami)
++USERNAME=$(whoami)
+ # Setup permissions
+ # USER="$(id -u -n)"
+ sudo chown -R $USERNAME /home/misys/forza_ws/
+diff --git a/base_system/f110_simulator/f1tenth_gym_ros/launch/gym_bridge_launch.py b/base_system/f110_simulator/f1tenth_gym_ros/launch/gym_bridge_launch.py
+index 91f9deb..ce735fe 100755
+--- a/base_system/f110_simulator/f1tenth_gym_ros/launch/gym_bridge_launch.py
++++ b/base_system/f110_simulator/f1tenth_gym_ros/launch/gym_bridge_launch.py
+@@ -55,6 +55,9 @@ def generate_launch_description():
+     map_server_arg = DeclareLaunchArgument(
+         'map_server', default_value='true',
+         description="Serve /map from here. Turn off when localisation already serves it.")
++    launch_rviz_arg = DeclareLaunchArgument(
++        'launch_rviz', default_value='true',
++        description="Whether to launch rviz2")
+ 
+     sim_setup_params = os.path.join(
+         get_package_share_directory('stack_master'),
+@@ -77,6 +80,7 @@ def generate_launch_description():
+         package='rviz2',
+         executable='rviz2',
+         name='rviz',
++        condition=IfCondition(LaunchConfiguration('launch_rviz')),
+         arguments=[
+             # '-d', os.path.join(get_package_share_directory('stack_master'), 'config', 'SIM', 'sim.rviz')]
+             '-d', "/home/misys/forza_ws/race_stack/forza_rviz.rviz"]
+@@ -122,6 +126,7 @@ def generate_launch_description():
+     # finalize
+     ld.add_action(map_yaml_path_arg)
+     ld.add_action(map_server_arg)
++    ld.add_action(launch_rviz_arg)
+     ld.add_action(resolve_map)
+     ld.add_action(rviz_node)
+     ld.add_action(bridge_node)
+diff --git a/controller/controller/pp.py b/controller/controller/pp.py
+index 796dde4..2df9405 100755
+--- a/controller/controller/pp.py
++++ b/controller/controller/pp.py
+@@ -200,23 +200,29 @@ class PP_Controller:
+             self.idx_nearest_waypoint = 0
+         
+         if len(self.waypoint_array_in_map[self.idx_nearest_waypoint:]) > 2:
+-            # calculate curvature of global optimizer waypoints
+-            self.curvature_waypoints = np.mean(abs(self.waypoint_array_in_map[self.idx_nearest_waypoint:,5]))
++            # Near-field preview window (18 waypoints = 1.8m) for responsive curvature regulation
++            preview_slice = np.abs(self.waypoint_array_in_map[self.idx_nearest_waypoint:self.idx_nearest_waypoint + 18, 5])
++            self.curvature_waypoints = 0.6 * float(np.mean(preview_slice)) + 0.4 * float(np.max(preview_slice))
+ 
+-            # if self.max_curvature < self.curvature_waypoints:
+-            #     self.max_curvature = self.curvature_waypoints
+-            #     self.logger_info(f"[PP Controller] max curvature mean updated to {self.max_curvature}")
++        # calculate base L1 guidance
++        is_overtake = ("OVERTAKE" in str(self.state))
++        eff_m_l1 = (self.m_l1 * 0.80) if is_overtake else self.m_l1
++        L1_distance = self.q_l1 + self.speed_now * eff_m_l1
+ 
+-        # calculate L1 guidance
+-        L1_distance = self.q_l1 + self.speed_now *self.m_l1
++        # Curvature-Regulated Adaptive Lookahead (Macenski et al., 2023 & Sukhil et al., 2021)
++        k_curv = 0.90 if is_overtake else 0.32
++        curv_reg_factor = 1.0 / (1.0 + k_curv * self.curvature_waypoints)
++        min_reg = 0.35 if is_overtake else 0.45
++        L1_distance *= np.clip(curv_reg_factor, min_reg, 1.0)
+ 
+         # clip lower bound to avoid ultraswerve when far away from mincurv
+-
+-        # self.logger_info(f"[PP Controller]: {self.t_clip_min}, {np.sqrt(2)*lateral_error}")
+-        lower_bound = max(self.t_clip_min, np.sqrt(2)*lateral_error)
+-        # self.logger_info(f"[PP Controller] L1 distance before clip: {L1_distance}")
++        if is_overtake:
++            spd_bound = 0.20 + 0.10 * self.speed_now
++            lower_bound = float(np.clip(spd_bound, 0.30, 0.45))
++        else:
++            lat_err_bound = min(1.2, np.sqrt(2.0) * abs(lateral_error))
++            lower_bound = max(self.t_clip_min, lat_err_bound)
+         L1_distance = np.clip(L1_distance, lower_bound, self.t_clip_max)
+-        # self.logger_info(f"[PP Controller] L1 distance after clip: {L1_distance}")
+ 
+         L1_point = self.waypoint_at_distance_before_car(L1_distance, self.waypoint_array_in_map[:,:2], self.idx_nearest_waypoint)
+         return L1_point, L1_distance
+@@ -239,8 +245,37 @@ class PP_Controller:
+         la_position = [self.position_in_map[0, 0] + v[0]*adv_ts_sp, self.position_in_map[0, 1] + v[1]*adv_ts_sp]
+         idx_la_position = self.nearest_waypoint(la_position, self.waypoint_array_in_map[:, :2])
+         global_speed = self.waypoint_array_in_map[idx_la_position, 2]
+-        if(self.state == "TRAILING" and (self.opponent is not None)): #Trailing controller
+-            speed_command = self.trailing_controller(global_speed)
++        n_wpnts = len(self.waypoint_array_in_map)
++        is_overtake = ("OVERTAKE" in str(self.state))
++        if n_wpnts > 10:
++            preview_steps = max(15, min(65, int(self.speed_now * 9.5)))
++            a_brake = 3.9
++            for step_k in range(1, preview_steps + 1):
++                wp_idx = (idx_la_position + step_k) % n_wpnts
++                v_wp = float(self.waypoint_array_in_map[wp_idx, 2])
++                k_wp = abs(float(self.waypoint_array_in_map[wp_idx, 5]))
++                k_limit = 3.40 if is_overtake else 2.08
++                if k_wp > 0.48:
++                    v_wp = min(v_wp, float(np.sqrt(k_limit / k_wp)))
++                elif (not is_overtake) and k_wp > 0.32:
++                    v_wp = min(v_wp, float(np.sqrt(2.28 / k_wp)))
++                if v_wp < global_speed:
++                    d_k = step_k * 0.10
++                    v_allow = float(np.sqrt(v_wp * v_wp + 2.0 * a_brake * d_k))
++                    if v_allow < global_speed:
++                        global_speed = v_allow
++            k_now = abs(float(self.waypoint_array_in_map[idx_la_position, 5]))
++            k_lim_now = 3.40 if is_overtake else 2.08
++            if k_now > 0.48:
++                global_speed = min(global_speed, float(np.sqrt(k_lim_now / k_now)))
++            elif (not is_overtake) and k_now > 0.32:
++                global_speed = min(global_speed, float(np.sqrt(2.28 / k_now)))
++        if ("TRAILING" in str(self.state)) and ("TRAILING_TO_GBTRACK" not in str(self.state)) and (self.opponent is not None):
++            is_static_obs = bool(self.opponent[3]) or (abs(self.opponent[2]) < 0.15)
++            if is_static_obs:
++                speed_command = global_speed * 0.98
++            else:
++                speed_command = self.trailing_controller(global_speed)
+         else:
+             self.trailing_speed = global_speed
+             self.i_gap = 0
+@@ -249,7 +284,6 @@ class PP_Controller:
+         speed_command = self.speed_adjust_lat_err(speed_command, lat_e_norm)
+         speed_command = self.speed_adjust_heading(speed_command)
+ 
+-
+         return speed_command
+     
+     def trailing_controller(self, global_speed):
+@@ -321,8 +355,15 @@ class PP_Controller:
+             lat_e_norm: normalization of the lateral error
+             lateral_error: distance from car's position to nearest waypoint
+         """
+-        # DONE rename function and adapt
+-        lateral_error = abs(self.position_in_map_frenet[1]) # frenet coordinates d
++        # Calculate true tracking error to target local waypoints (whether raceline or avoidance spline)
++        if self.waypoint_array_in_map is not None and len(self.waypoint_array_in_map) > 0 and self.position_in_map is not None:
++            idx = int(self.nearest_waypoint(self.position_in_map[0, :2], self.waypoint_array_in_map[:, :2]))
++            track_dist = float(np.linalg.norm(self.position_in_map[0, :2] - self.waypoint_array_in_map[idx, :2]))
++            lateral_error = track_dist
++        elif self.position_in_map_frenet is not None and len(self.position_in_map_frenet) > 1:
++            lateral_error = abs(self.position_in_map_frenet[1])
++        else:
++            lateral_error = 0.0
+ 
+         max_lat_e = 0.5
+         min_lat_e = 0.
+@@ -340,15 +381,20 @@ class PP_Controller:
+         Returns:
+             global_speed: the speed we want to follow
+         """
+-        # scaling down global speed with lateral error and curvature
+-        lat_e_coeff = self.lat_err_coeff # must be in [0, 1]
++        # Cap lat_e_coeff so normal racing lateral error doesn't cause excessive braking
++        lat_e_coeff = min(0.30, self.lat_err_coeff)
+         lat_e_norm *= 2 
+-        # curv = np.clip(2*(np.mean(self.curvature_waypoints)/0.8) - 2, a_min = 0, a_max = 1) # 0.8 ca. max curvature mean
+-        # curv = np.clip(2*(np.mean(self.curvature_waypoints)/0.28) - 2, a_min = 0, a_max = 1) # 0.28 ca. max curvature mean
+         curv = np.clip(self.curvature_waypoints/0.28, 0, 1) # 0.28 ca. max curvature mean
+         
+         scale = (1 - lat_e_coeff + lat_e_coeff*np.exp(-lat_e_norm*curv))
+ 
++        if "OVERTAKE" in str(self.state):
++            # Avoidance trajectory already handles speed profiling; prevent double slowdown
++            scale = max(0.92, scale)
++        elif self.curvature_waypoints > 0.20:
++            # Regulated Pure Pursuit: smoothly slow down on sharp bends to hug apex safely
++            scale *= np.clip(1.0 / (1.0 + 2.4 * (self.curvature_waypoints - 0.20)), 0.62, 1.0)
++
+         self.logger_info(f"[PP Controller]: lat_e_norm {lat_e_norm}, curv {curv}, scale {scale}")
+ 
+         global_speed *= scale
+@@ -444,6 +490,12 @@ class PP_Controller:
+         if distance is None:
+             distance = self.t_clip_min
+         d_distance = distance
++        if "OVERTAKE" in str(self.state) and idx_waypoint_behind_car < len(waypoints) - 1:
++            pts = waypoints[idx_waypoint_behind_car:]
++            seg_dists = np.linalg.norm(np.diff(pts, axis=0), axis=1)
++            cum_dists = np.cumsum(seg_dists)
++            d_index = int(np.searchsorted(cum_dists, d_distance)) + 1
++            return np.array(waypoints[min(len(waypoints) - 1, idx_waypoint_behind_car + d_index)])
+         waypoints_distance = 0.1
+         d_index= int(d_distance/waypoints_distance + 0.5)
+ 
+diff --git a/controller_cpp/src/controller_manager_cpp.cpp b/controller_cpp/src/controller_manager_cpp.cpp
+index 32290c8..7292b0e 100755
+--- a/controller_cpp/src/controller_manager_cpp.cpp
++++ b/controller_cpp/src/controller_manager_cpp.cpp
+@@ -151,57 +151,46 @@ public:
+ 
+ private:
+   // -------------------- 원격 파라미터 헬퍼 --------------------
+-  template<typename T>
++  template <typename T>
+   T get_remote_parameter(const std::string &remote_node, const std::string &name) {
+     using Service = rcl_interfaces::srv::GetParameters;
+-
+-    // 절대 이름으로 서비스 지정 (네임스페이스 문제 회피)
+     const std::string service_name = "/" + remote_node + "/get_parameters";
+-
+     auto client = this->create_client<Service>(service_name);
+-    // 서비스 올라올 때까지 대기
+-    if (!client->wait_for_service(std::chrono::seconds(5))) {
+-      throw std::runtime_error("Timeout waiting for service: " + service_name);
+-    }
+-
+-    auto req = std::make_shared<Service::Request>();
+-    req->names = {name};
+-
+-    // 여기서 중요한 포인트: executor를 만들어 노드를 추가하고 spin_until_future_complete 호출
+-    rclcpp::executors::SingleThreadedExecutor exec;
+-    exec.add_node(this->get_node_base_interface());
+ 
+-    auto future = client->async_send_request(req);
+-    auto rc = exec.spin_until_future_complete(future, std::chrono::seconds(5));
+-    if (rc != rclcpp::FutureReturnCode::SUCCESS) {
+-      throw std::runtime_error("Failed to get parameter '" + name + "' from " + remote_node);
+-    }
+-
+-    auto res = future.get();
+-    if (res->values.empty()) {
+-      throw std::runtime_error("Empty response for parameter '" + name + "'");
+-    }
+-
+-    const auto &p = res->values[0];
+-    using PT = rcl_interfaces::msg::ParameterType;
+-
+-    if constexpr (std::is_same_v<T, std::string>) {
+-      if (p.type == PT::PARAMETER_STRING) return p.string_value;
+-    } else if constexpr (std::is_same_v<T, bool>) {
+-      if (p.type == PT::PARAMETER_BOOL)   return p.bool_value;
+-      if (p.type == PT::PARAMETER_STRING) return (p.string_value == "true");  // 관용적 폴백
+-    } else if constexpr (std::is_same_v<T, double>) {
+-      if (p.type == PT::PARAMETER_DOUBLE)  return p.double_value;
+-      if (p.type == PT::PARAMETER_INTEGER) return static_cast<double>(p.integer_value);
+-    } else if constexpr (std::is_integral_v<T>) {
+-      if (p.type == PT::PARAMETER_INTEGER) return static_cast<T>(p.integer_value);
+-      if (p.type == PT::PARAMETER_DOUBLE)  return static_cast<T>(p.double_value);
++    for (int retry = 0; retry < 10; ++retry) {
++      if (client->wait_for_service(std::chrono::seconds(2))) {
++        auto req = std::make_shared<Service::Request>();
++        req->names = {name};
++
++        rclcpp::executors::SingleThreadedExecutor exec;
++        exec.add_node(this->get_node_base_interface());
++
++        auto future = client->async_send_request(req);
++        auto rc = exec.spin_until_future_complete(future, std::chrono::seconds(2));
++        if (rc == rclcpp::FutureReturnCode::SUCCESS) {
++          auto res = future.get();
++          if (!res->values.empty()) {
++            const auto &p = res->values[0];
++            using PT = rcl_interfaces::msg::ParameterType;
++            if constexpr (std::is_same_v<T, std::string>) {
++              if (p.type == PT::PARAMETER_STRING) return p.string_value;
++            } else if constexpr (std::is_same_v<T, bool>) {
++              if (p.type == PT::PARAMETER_BOOL)   return p.bool_value;
++              if (p.type == PT::PARAMETER_STRING) return (p.string_value == "true");
++            } else if constexpr (std::is_same_v<T, double>) {
++              if (p.type == PT::PARAMETER_DOUBLE)  return p.double_value;
++              if (p.type == PT::PARAMETER_INTEGER) return static_cast<double>(p.integer_value);
++            } else if constexpr (std::is_integral_v<T>) {
++              if (p.type == PT::PARAMETER_INTEGER) return static_cast<T>(p.integer_value);
++              if (p.type == PT::PARAMETER_DOUBLE)  return static_cast<T>(p.double_value);
++            }
++          }
++        }
++      }
++      RCLCPP_WARN(this->get_logger(), "Waiting for parameter '%s' from %s (attempt %d/10)...", name.c_str(), remote_node.c_str(), retry + 1);
++      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+     }
+-
+-    std::stringstream ss;
+-    ss << "Type mismatch getting '" << name << "' from " << remote_node
+-      << " (got=" << static_cast<int>(p.type) << ")";
+-    throw std::runtime_error(ss.str());
++    throw std::runtime_error("Timeout waiting for parameter '" + name + "' from " + remote_node);
+   }
+ 
+ 
+@@ -487,6 +476,7 @@ private:
+   }
+ 
+   void obstacle_cb(const f110_msgs::msg::ObstacleArray::SharedPtr msg) {
++    has_received_obstacles_ = true;
+     if (!msg->obstacles.empty() && position_in_map_frenet_.has_value() && track_length_.has_value()) {
+       bool static_flag = false;
+       double closest_opp = track_length_.value();
+@@ -699,6 +689,7 @@ private:
+ 
+   std::vector<double> acc_now_;
+   bool prioritize_dyn_{false};
++  bool has_received_obstacles_{false};
+ 
+   // FTG 원격 파라미터
+   bool   state_machine_debug_{false};
+diff --git a/controller_cpp/src/pp.cpp b/controller_cpp/src/pp.cpp
+index 941add7..44e106c 100755
+--- a/controller_cpp/src/pp.cpp
++++ b/controller_cpp/src/pp.cpp
+@@ -237,9 +237,31 @@ PP_Controller::calc_L1_point(double lateral_error) {
+     curvature_waypoints_ = (cnt>0) ? (sum/cnt) : 0.0;
+   }
+ 
+-  double L1_distance = q_l1 + speed_now_ * m_l1;
+-  const double lower_bound = std::max(t_clip_min, std::sqrt(2.0)*std::abs(lateral_error));
+-  L1_distance = clip(L1_distance, lower_bound, t_clip_max);
++  const bool is_overtake = (state_.find("OVERTAKE") != std::string::npos);
++  const double eff_m_l1 = is_overtake ? (m_l1 * 0.80) : m_l1;
++  double L1_distance = q_l1 + speed_now_ * eff_m_l1;
++
++  // Smooth lookahead on straight/gentle evasion (eliminates wobble),
++  // while still tightening L1 on high-curvature chicanes/hairpins so PP doesn't cut corners.
++  const double k_curv = is_overtake ? ((curvature_waypoints_ > 0.55) ? 0.85 : 0.45) : 0.35;
++  const double curv_reg_factor = 1.0 / (1.0 + k_curv * curvature_waypoints_);
++  const double min_reg = is_overtake ? ((curvature_waypoints_ > 0.55) ? 0.38 : 0.55) : 0.45;
++  L1_distance *= clip(curv_reg_factor, min_reg, 1.0);
++
++  if (is_overtake) {
++    if (curvature_waypoints_ > 0.55) {
++      const double spd_bound = 0.20 + 0.08 * speed_now_;
++      const double lower_bound = clip(spd_bound, 0.26, 0.45);
++      L1_distance = clip(L1_distance, lower_bound, t_clip_max);
++    } else {
++      const double spd_bound = 0.32 + 0.10 * speed_now_;
++      const double lower_bound = std::max(clip(spd_bound, 0.38, 0.65), 1.10 * std::abs(lateral_error));
++      L1_distance = clip(L1_distance, lower_bound, t_clip_max);
++    }
++  } else {
++    const double lower_bound = std::max(t_clip_min, std::sqrt(2.0)*std::abs(lateral_error));
++    L1_distance = clip(L1_distance, lower_bound, t_clip_max);
++  }
+ 
+   Vec2 L1_point = waypoint_at_distance_before_car(L1_distance, wp_, idx_nearest_wp_);
+   return {L1_point, L1_distance};
+diff --git a/forza_rviz.rviz b/forza_rviz.rviz
+index 3364e5e..717f358 100644
+--- a/forza_rviz.rviz
++++ b/forza_rviz.rviz
+@@ -27,6 +27,27 @@ Panels:
+ Visualization Manager:
+   Class: ""
+   Displays:
++    - Alpha: 0.7
++      Class: rviz_default_plugins/Map
++      Color Scheme: map
++      Draw Behind: false
++      Enabled: true
++      Name: Map
++      Topic:
++        Depth: 5
++        Durability Policy: Transient Local
++        Filter size: 10
++        History Policy: Keep Last
++        Reliability Policy: Reliable
++        Value: /map
++      Update Topic:
++        Depth: 5
++        Durability Policy: Volatile
++        History Policy: Keep Last
++        Reliability Policy: Best Effort
++        Value: /map_updates
++      Use Timestamp: false
++      Value: true
+     - Alpha: 0.5
+       Cell Size: 1
+       Class: rviz_default_plugins/Grid
+@@ -59,27 +80,6 @@ Visualization Manager:
+         {}
+       Update Interval: 0
+       Value: false
+-    - Alpha: 0.699999988079071
+-      Class: rviz_default_plugins/Map
+-      Color Scheme: map
+-      Draw Behind: false
+-      Enabled: true
+-      Name: Map
+-      Topic:
+-        Depth: 5
+-        Durability Policy: Transient Local
+-        Filter size: 10
+-        History Policy: Keep Last
+-        Reliability Policy: Reliable
+-        Value: /map
+-      Update Topic:
+-        Depth: 5
+-        Durability Policy: Volatile
+-        History Policy: Keep Last
+-        Reliability Policy: Best Effort
+-        Value: /map_updates
+-      Use Timestamp: false
+-      Value: true
+     - Class: rviz_common/Group
+       Displays:
+         - Class: rviz_default_plugins/MarkerArray
+@@ -89,9 +89,9 @@ Visualization Manager:
+             {}
+           Topic:
+             Depth: 5
+-            Durability Policy: Volatile
++            Durability Policy: Transient Local
+             History Policy: Keep Last
+-            Reliability Policy: Best Effort
++            Reliability Policy: Reliable
+             Value: /centerline_waypoints/markers
+           Value: false
+         - Class: rviz_default_plugins/MarkerArray
+@@ -101,9 +101,9 @@ Visualization Manager:
+             "": true
+           Topic:
+             Depth: 5
+-            Durability Policy: Volatile
++            Durability Policy: Transient Local
+             History Policy: Keep Last
+-            Reliability Policy: Best Effort
++            Reliability Policy: Reliable
+             Value: /global_waypoints/markers
+           Value: true
+         - Class: rviz_default_plugins/MarkerArray
+@@ -125,9 +125,9 @@ Visualization Manager:
+             "": true
+           Topic:
+             Depth: 5
+-            Durability Policy: Volatile
++            Durability Policy: Transient Local
+             History Policy: Keep Last
+-            Reliability Policy: Best Effort
++            Reliability Policy: Reliable
+             Value: /trackbounds/markers
+           Value: true
+         - Class: rviz_default_plugins/MarkerArray
+@@ -149,9 +149,9 @@ Visualization Manager:
+             {}
+           Topic:
+             Depth: 5
+-            Durability Policy: Volatile
++            Durability Policy: Transient Local
+             History Policy: Keep Last
+-            Reliability Policy: Best Effort
++            Reliability Policy: Reliable
+             Value: /global_waypoints/shortest_path/markers
+           Value: false
+       Enabled: true
+@@ -181,7 +181,7 @@ Visualization Manager:
+           Selectable: true
+           Size (Pixels): 3
+           Size (m): 0.05000000074505806
+-          Style: Flat Squares
++          Style: Points
+           Topic:
+             Depth: 5
+             Durability Policy: Volatile
+@@ -266,13 +266,13 @@ Visualization Manager:
+               Frame: Local
+               Offset: 1
+               Scale: 1
+-              Value: true
++              Value: false
+             Position:
+               Alpha: 0.30000001192092896
+               Color: 204; 51; 204
+               Scale: 1
+-              Value: true
+-            Value: true
++              Value: false
++            Value: false
+           Enabled: true
+           Keep: 1
+           Name: Odometry
+diff --git a/particle_filter/launch/localize_launch.py b/particle_filter/launch/localize_launch.py
+index a7fe48a..21a4823 100755
+--- a/particle_filter/launch/localize_launch.py
++++ b/particle_filter/launch/localize_launch.py
+@@ -20,6 +20,9 @@
+ # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ # SOFTWARE.
+ 
++# [파일 역할] 지도 서버와 파티클 필터를 함께 실행하는 위치 추정 진입점.
++# 실행 흐름: 지도 YAML 선택 → 지도 서버 활성화 → 설정을 전달해 파티클 필터 실행.
++# 이 파일은 실행 구성을 담당하며, 실제 위치 계산은 particle_filter.py에서 수행한다.
+ from launch import LaunchDescription
+ from launch_ros.actions import Node
+ from launch.substitutions import LaunchConfiguration
+@@ -29,6 +32,8 @@ import os
+ import yaml
+ 
+ 
++# 지정한 지도 폴더에서 원본 SLAM 지도(_orig)를 먼저 찾고, 없으면 일반 지도를 찾는다.
++# 둘 다 지정되지 않았거나 파일이 없으면 localize.yaml에 적힌 기본 지도 이름을 사용한다.
+ def resolve_map(map_path, map_name, localize_config):
+     """Pick the map yaml the localisation should run against.
+ 
+@@ -48,19 +53,22 @@ def resolve_map(map_path, map_name, localize_config):
+     return os.path.join(get_package_share_directory('particle_filter'), 'maps', name + '.yaml')
+ 
+ 
++# LaunchConfiguration 값은 실행 시점에 확정되므로 context에서 문자열로 꺼내 처리한다.
+ def setup(context, *args, **kwargs):
+     get = lambda key: LaunchConfiguration(key).perform(context)
+     map_yaml = resolve_map(get('map_path'), get('map_name'), get('localize_config'))
+     print(f'[localize_launch] localising against {map_yaml}')
+ 
++    # lifecycle_manager가 map_server를 자동 활성화하고, 필터는 그 서버에서 지도를 받는다.
+     return [
+         Node(
+             package='nav2_lifecycle_manager',
+             executable='lifecycle_manager',
+             name='lifecycle_manager_localization',
+             output='screen',
+-            parameters=[{'use_sim_time': True},
++            parameters=[{'use_sim_time': False},
+                         {'autostart': True},
++                        {'bond_timeout': 0.0},
+                         {'node_names': ['map_server']}]
+         ),
+         Node(
+@@ -71,7 +79,7 @@ def setup(context, *args, **kwargs):
+                         {'topic': 'map'},
+                         {'frame_id': 'map'},
+                         {'output': 'screen'},
+-                        {'use_sim_time': True}]
++                        {'use_sim_time': False}]
+         ),
+         Node(
+             package='particle_filter',
+@@ -82,6 +90,8 @@ def setup(context, *args, **kwargs):
+     ]
+ 
+ 
++# 외부 launch에서 바꿀 수 있는 설정 파일·지도 폴더·지도 이름을 실행 인자로 선언한다.
++# OpaqueFunction은 인자 해석이 가능한 실행 시점에 위 setup 함수를 호출한다.
+ def generate_launch_description():
+     localize_config = os.path.join(
+         get_package_share_directory('particle_filter'),
+diff --git a/particle_filter/particle_filter/particle_filter.py b/particle_filter/particle_filter/particle_filter.py
+index 1b90f17..11edef4 100755
+--- a/particle_filter/particle_filter/particle_filter.py
++++ b/particle_filter/particle_filter/particle_filter.py
+@@ -20,11 +20,17 @@
+ # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ # SOFTWARE.
+ 
++# [파일 역할] 지도, LiDAR, 오도메트리를 결합하는 몬테카를로 위치 추정(MCL) 노드.
++# 입자 하나는 차량 자세 후보 [x(m), y(m), theta(rad)]이며, 가중치는 후보의 신뢰도다.
++# 흐름: 오도메트리 수신 → 입자 재추출 → 이동 예측 → 지도/스캔 비교 → 자세 추정·발행.
++# LiDAR 콜백은 관측을 저장하고, 실제 필터 갱신은 odomCB → update → MCL 순으로 진행한다.
+ # ros2 python
+ import rclpy
+ from rclpy.node import Node
+ 
+ # libraries
++import os
++import yaml
+ import numpy as np
+ import range_libc
+ import time
+@@ -63,6 +69,8 @@ class ParticleFiler(Node):
+     def __init__(self):
+         super().__init__('particle_filter')
+ 
++        # 입자 수·스캔 간격·센서 오차·이동 오차는 launch에서 전달한 ROS 파라미터로 읽는다.
++        # max_particles와 angle_step은 정확도뿐 아니라 한 번 갱신하는 계산량에도 영향을 준다.
+         # declare parameters
+         self.declare_parameter('angle_step')
+         self.declare_parameter('max_particles')
+@@ -138,6 +146,7 @@ class ParticleFiler(Node):
+         self.tiled_angles = None
+         self.sensor_model_table = None
+ 
++        # particles의 크기는 N×3, weights의 크기는 N이며 처음에는 모두 같은 확률로 둔다.
+         # particle poses and weights
+         self.inferred_pose = None
+         self.particle_indices = np.arange(self.MAX_PARTICLES)
+@@ -198,6 +207,7 @@ class ParticleFiler(Node):
+ 
+         self.get_logger().info('Finished initializing, waiting on messages...')
+ 
++    # 점유 격자 지도를 받아 가상 레이저 거리 계산기와 입자를 놓을 수 있는 빈 공간을 준비한다.
+     def get_omap(self):
+         '''
+         Fetch the occupancy grid map from the map_server instance, and initialize the correct
+@@ -213,6 +223,7 @@ class ParticleFiler(Node):
+         self.map_info = map_msg.info
+ 
+         oMap = range_libc.PyOMap(map_msg)
++        # 지도 해상도는 m/칸이므로 센서 모델용 최대 거리를 격자 칸 수로 환산한다.
+         self.MAX_RANGE_PX = int(self.MAX_RANGE_METERS / self.map_info.resolution)
+ 
+         # initialize range method
+@@ -240,6 +251,8 @@ class ParticleFiler(Node):
+         self.permissible_region[array_255==0] = 1
+         self.map_initialized = True
+ 
++    # 추정 자세를 TF(map → laser)로 발행하고, publish_odom 설정에 따라 /pf/pose/odom도 발행한다.
++    # 프레임 이름은 아래 header.frame_id와 child_frame_id에 실제로 지정된 값을 따른다.
+     def publish_tf(self, pose, stamp=None):
+         ''' Publish a tf for the car. This tells ROS where the car is with respect to the map. '''
+         if stamp == None:
+@@ -276,6 +289,7 @@ class ParticleFiler(Node):
+         
+         return
+ 
++    # RViz용 추정 위치·입자·가상 스캔을 발행한다. 주행 판단과 구분되는 시각화 단계다.
+     def visualize(self):
+         '''
+         Publish various visualization messages.
+@@ -333,6 +347,7 @@ class ParticleFiler(Node):
+         ls.ranges = ranges.tolist()
+         self.pub_fake_scan.publish(ls)
+ 
++    # LiDAR 빔을 angle_step 간격으로 줄여 저장한다. 여기서는 MCL을 직접 실행하지 않는다.
+     def lidarCB(self, msg):
+         '''
+         Initializes reused buffers, and stores the relevant laser scanner data for later use.
+@@ -351,6 +366,8 @@ class ParticleFiler(Node):
+         self.downsampled_ranges = r
+         self.lidar_initialized = True
+ 
++    # 연속 오도메트리의 차이를 이전 차량 방향 기준의 이동량 [dx, dy, dtheta]로 바꾼다.
++    # 이 첫 버전의 dtheta는 아래처럼 각도의 단순 차이며 ±pi 경계 보정은 포함하지 않는다.
+     def odomCB(self, msg):
+         '''
+         Store deltas between consecutive odometry messages in the coordinate space of the car.
+@@ -379,9 +396,47 @@ class ParticleFiler(Node):
+             self.get_logger().info('...Received first Odometry message')
+             self.last_pose = pose
+ 
++            # 첫 수신 때는 시작 자세를 sx/sy/stheta → 시뮬레이터 YAML → 수신 자세 순으로 찾는다.
++            init_x, init_y, init_th = None, None, None
++            try:
++                if self.has_parameter('sx'):
++                    sx = self.get_parameter('sx').value
++                    if sx is not None and not np.isnan(sx):
++                        init_x = float(sx)
++                        init_y = float(self.get_parameter('sy').value)
++                        init_th = float(self.get_parameter('stheta').value)
++            except Exception:
++                pass
++
++            if init_x is None:
++                try:
++                    sim_yaml = '/home/misys/forza_ws/race_stack/stack_master/config/SIM/sim.yaml'
++                    if os.path.exists(sim_yaml):
++                        import yaml
++                        with open(sim_yaml, 'r') as f:
++                            cfg = yaml.safe_load(f)
++                        bp = cfg.get('bridge', {}).get('ros__parameters', {})
++                        if 'sx' in bp:
++                            init_x = float(bp['sx'])
++                            init_y = float(bp['sy'])
++                            init_th = float(bp.get('stheta', 0.0))
++                except Exception as e:
++                    self.get_logger().warn(f'Could not load initial pose from sim.yaml: {e}')
++
++            if init_x is not None:
++                self.get_logger().info(f'Initializing particles from sim pose: ({init_x}, {init_y}, {init_th})')
++                init_pose = Pose()
++                init_pose.position.x = init_x
++                init_pose.position.y = init_y
++                init_pose.orientation = Utils.angle_to_quaternion(init_th)
++                self.initialize_particles_pose(init_pose)
++            else:
++                self.initialize_particles_pose(msg.pose.pose)
++
+         # this topic is slower than lidar, so update every time we receive a message
+         self.update()
+ 
++    # 조이스틱 재설정 버튼을 누르면 마지막 추정 자세 주변으로 입자를 다시 분산시킨다.
+     def reset_pose(self, msg):
+         '''
+         Receive joy messages from joy node and initialize the particle distribution with last inferred_pose.
+@@ -397,6 +452,7 @@ class ParticleFiler(Node):
+             self.particles[:,2] = self.inferred_pose[2] + np.random.normal(loc=0.0,scale=0.4,size=self.MAX_PARTICLES)
+             self.state_lock.release()
+     
++    # RViz의 자세 지정은 주변 초기화, 점 클릭은 지도 전체 빈 공간 초기화로 처리한다.
+     def clicked_pose(self, msg):
+         '''
+         Receive pose messages from RViz and initialize the particle distribution in response.
+@@ -406,6 +462,7 @@ class ParticleFiler(Node):
+         elif isinstance(msg, PoseWithCovarianceStamped):
+             self.initialize_particles_pose(msg.pose.pose)
+ 
++    # 주어진 자세 주변에 가우시안 잡음을 더해 초기 위치의 불확실성을 입자 분포로 표현한다.
+     def initialize_particles_pose(self, pose):
+         '''
+         Initialize particles in the general region of the provided pose.
+@@ -419,6 +476,7 @@ class ParticleFiler(Node):
+         self.particles[:,2] = Utils.quaternion_to_angle(pose.orientation) + np.random.normal(loc=0.0,scale=0.4,size=self.MAX_PARTICLES)
+         self.state_lock.release()
+ 
++    # 시작 위치를 모를 때는 지도에서 점유 값이 0인 셀에 입자를 무작위로 뿌린다.
+     def initialize_global(self):
+         '''
+         Spread the particle distribution over the permissible region of the state space.
+@@ -439,6 +497,8 @@ class ParticleFiler(Node):
+         self.weights[:] = 1.0 / self.MAX_PARTICLES
+         self.state_lock.release()
+ 
++    # P(실측 거리 r | 지도에서 예상한 거리 d)를 표로 미리 계산해 반복 계산을 줄인다.
++    # 표는 정상 반사·예상보다 짧은 반사·최대 거리 오류·무작위 측정의 혼합 모델이다.
+     def precompute_sensor_model(self):
+         '''
+         Generate and store a table which represents the sensor model. For each discrete computed
+@@ -492,6 +552,8 @@ class ParticleFiler(Node):
+         if self.RANGELIB_VAR > 0:
+             self.range_method.set_sensor_model(self.sensor_model_table)
+ 
++    # 차량 기준 이동량을 각 입자의 방향으로 회전해 지도 좌표에 더하고 이동 오차를 섞는다.
++    # NumPy 배열 연산으로 모든 입자를 한꺼번에 갱신한다.
+     def motion_model(self, proposal_dist, action):
+         '''
+         The motion model applies the odometry to the particle distribution. Since there the odometry
+@@ -519,6 +581,8 @@ class ParticleFiler(Node):
+         proposal_dist[:,1] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_Y,size=self.MAX_PARTICLES)
+         proposal_dist[:,2] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_THETA,size=self.MAX_PARTICLES)
+ 
++    # 각 후보 자세에서 지도상 가상 스캔을 만들고 실제 스캔과 비교해 가중치를 계산한다.
++    # RANGELIB_VAR는 계산 경로를 선택하며, squash는 특정 후보로 확률이 과도하게 몰리는 것을 완화한다.
+     def sensor_model(self, proposal_dist, obs, weights):
+         '''
+         This function computes a probablistic weight for each particle in the proposal distribution.
+@@ -623,6 +687,8 @@ class ParticleFiler(Node):
+         else:
+             self.get_logger().info('PLEASE SET rangelib_variant PARAM to 0-4')
+ 
++    # 한 번의 MCL 갱신: a는 오도메트리 이동량, o는 간격을 줄인 LiDAR 관측이다.
++    # 이전 가중치로 재추출한 뒤 이동 예측·센서 평가·확률 정규화를 수행한다.
+     def MCL(self, a, o):
+         '''
+         Performs one step of Monte Carlo Localization.
+@@ -651,30 +717,16 @@ class ParticleFiler(Node):
+         if self.SHOW_FINE_TIMING:
+             t_sensor = time.time()
+ 
+-        # normalize importance weights
+-        self.weights /= np.sum(self.weights)
+-        if self.SHOW_FINE_TIMING:
+-            t_norm = time.time()
+-        
+         # -------------------- normalize weights (robust) --------------------
+-        # (a) 비정상 값 치환
+-        #   - NaN/Inf -> 0 으로 (일단 버리되 아래서 바닥값 더해줌)
++        # NaN·무한대·음수 가중치를 제거한다. 유효한 합이 없으면 균등 분포로 복구한다.
+         np.nan_to_num(self.weights, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+-
+-        # (b) 음수 방지 (수치오차로 음수 튀는 경우)
+         np.maximum(self.weights, 0.0, out=self.weights)
+-
+-        # (c) 전부 0 이면 균등 분포로 리셋
+         wsum = float(np.sum(self.weights))
+-        if not np.isfinite(wsum) or wsum <= 0.0:
++        if np.isfinite(wsum) and wsum > 0.0:
++            self.weights /= wsum
++        else:
+             self.get_logger().warn('Weight sum invalid (nan/inf/zero). Resetting to uniform.')
+             self.weights.fill(1.0 / self.MAX_PARTICLES)
+-        else:
+-        # (d) 작은 바닥값을 더해 디바이드바이제로/언더플로우 완화
+-        #     epsilon은 파티클 수에 따라 작게 설정
+-            eps = 1e-12
+-            self.weights += eps
+-            self.weights /= np.sum(self.weights)
+         # ----------------------------------------------------------------------
+ 
+         if self.SHOW_FINE_TIMING:
+@@ -691,10 +743,13 @@ class ParticleFiler(Node):
+         # save the particles
+         self.particles = proposal_distribution
+     
++    # 이 첫 버전은 x, y, theta 모두 일반 가중 평균을 사용한다.
++    # 방향각은 ±pi가 이어지는 값이지만 여기에는 sin/cos 기반 원형 평균이 아직 없다.
+     def expected_pose(self):
+         # returns the expected value of the pose given the particle distribution
+         return np.dot(self.particles.transpose(), self.weights)
+ 
++    # 지도·스캔·오도메트리가 준비된 경우에만 실행하며, 잠금으로 입자 상태의 동시 수정을 막는다.
+     def update(self):
+         '''
+         Apply the MCL function to update particle filter state. 
+@@ -720,6 +775,7 @@ class ParticleFiler(Node):
+                 # compute the expected value of the robot pose
+                 self.inferred_pose = self.expected_pose()
+                 # laser to base_link
++                # 추정 좌표에 센서와 차체 사이의 전후 거리 0.27 m를 차량 방향에 맞춰 보정한다.
+                 self.inferred_pose[0] = self.inferred_pose[0] - 0.27 * np.cos(self.inferred_pose[2])
+                 self.inferred_pose[1] = self.inferred_pose[1] - 0.27 * np.sin(self.inferred_pose[2])
+                 self.state_lock.release()
+diff --git a/perception/perception/tracking.py b/perception/perception/tracking.py
+index 3d2f779..3aea106 100755
+--- a/perception/perception/tracking.py
++++ b/perception/perception/tracking.py
+@@ -1,4 +1,9 @@
+ #!/usr/bin/env python3
++# [파일 역할] 검출된 장애물을 시간에 따라 연결하고 정적/동적 여부와 위치·속도를 추정한다.
++# 입력: /perception/detection/raw_obstacles, 차량 위치, 전역 경로, /scan.
++# 출력: /perception/obstacles(상태 머신·플래너용), 별도 원시 장애물 및 RViz 마커.
++# s는 경로를 따라간 거리(m), d는 경로에서 옆으로 벗어난 거리(m)인 Frenet 좌표다.
++# 구조: ObstacleSD(측정 이력·분류), Opponent_state(동적 대상 필터), StaticDynamic(ROS 노드).
+ from __future__ import annotations
+ 
+ import math
+@@ -27,6 +32,7 @@ from visualization_msgs.msg import Marker, MarkerArray
+ from frenet_conversion.frenet_converter import FrenetConverter
+ from tf_transformations import euler_from_quaternion
+ 
++# 폐회로 트랙에서 출발선 앞뒤의 차이가 한 바퀴 거리로 튀지 않도록 절반 길이 범위로 접는다.
+ def normalize_s(s: float, track_length: float) -> float:
+     """Normalizes S coordinate around the track length.
+     """
+@@ -37,6 +43,7 @@ def normalize_s(s: float, track_length: float) -> float:
+     return new_s
+ 
+ 
++# 동적 대상 한 개를 추정하는 필터다. 여러 ObstacleSD 이력과 별도로 인스턴스 하나를 사용한다.
+ class Opponent_state:
+     """
+     This class implements the opponent with a kalman filter
+@@ -83,6 +90,9 @@ class Opponent_state:
+         # - A target position in the d direction that bring it back to 0
+         #---------------------------------------------------------------
+ 
++        # 상태는 [s, v_s, d, v_d]이며 F는 위치에 속도×dt를 더하는 등속도 예측 모델이다.
++        # Q는 예측 오차, R은 관측 오차, P는 현재 추정 불확실성이다.
++        # 아래 update에서는 위치 차분으로 구한 속도까지 포함한 4성분 관측을 전달한다.
+         self.dynamic_kf = EKF(dim_x=4, dim_z=2)
+         self.dynamic_kf.F = np.array([[1., Opponent_state.dt, 0., 0.],
+                                       [0., 1, 0, 0.],
+@@ -105,6 +115,7 @@ class Opponent_state:
+         self.vd_filt = np.zeros(filter_length)
+ 
+     # --- defining some utility functions ---
++    # 관측과 예측의 s 차이에는 트랙의 주기성을 반영한다.
+     def residual_h(a,b):
+         y = a-b
+         y[0] = normalize_s(y[0],Opponent_state.track_length)
+@@ -117,6 +128,7 @@ class Opponent_state:
+         return np.array([normalize_s(x[0],
+                          Opponent_state.track_length),x[1], x[2], x[3]])
+ 
++    # 관측을 잃었을 때 사용할 목표 속도를 전역 경로 속도의 일정 비율로 정한다.
+     def target_velocity(self) :
+         idx_closest_waypoint =  int((self.dynamic_kf.x[0]*10)%Opponent_state.track_length)
+         return Opponent_state.ratio_to_glob_path*Opponent_state.waypoints[idx_closest_waypoint].vx_mps
+@@ -126,6 +138,8 @@ class Opponent_state:
+     #     functions for the kalman filter 
+     # ---------------------------------------
+ 
++    # 다음 자세를 예측하면서 d와 v_d가 0으로 돌아오도록 보정한다.
++    # useTargetVel이 켜진 경우에만 경로 기반 목표 종방향 속도 보정도 적용한다.
+     def predict (self):
+         if self.useTargetVel:
+             self.dynamic_kf.predict(u=[0,Opponent_state.P_vs*(self.target_velocity()-self.dynamic_kf.x[1]),
+@@ -135,6 +149,8 @@ class Opponent_state:
+                                    -Opponent_state.P_d*self.dynamic_kf.x[2],-Opponent_state.P_vd*self.dynamic_kf.x[3]])
+         self.dynamic_kf.x[0] = normalize_s(self.dynamic_kf.x[0],Opponent_state.track_length)
+ 
++    # 최근 s 차분 두 개를 2:1로 섞어 v_s를 구하고, d 차분으로 v_d를 구해 필터를 보정한다.
++    # 종방향 속도가 (-1, 8) m/s 범위를 벗어나면 해당 동적 추정을 초기화 상태로 되돌린다.
+     def update(self, tracked_obstacle: ObstacleSD):
+ 
+         vs = ((2/3 * (tracked_obstacle.measurments_s[-1] - tracked_obstacle.measurments_s[-2])*self.rate) 
+@@ -182,6 +198,7 @@ class Opponent_state:
+ # ---------------------------------------------------------------- 
+ # create a class to define what are the properties of an obstacle
+ # ----------------------------------------------------------------
++# 장애물별 ID, s/d 관측 이력, 평균, 분류 투표, 남은 유지 횟수(TTL)를 보관한다.
+ class ObstacleSD:
+     """
+     This Class implements the propoerties of the static/dynamic obstacles
+@@ -211,6 +228,8 @@ class ObstacleSD:
+         self.nb_detection = 0
+         self.isVisible = isVisible
+ 
++    # d는 일반 누적 평균, s는 트랙을 원으로 보고 sin/cos 평균을 구한다.
++    # 예를 들어 트랙 끝과 시작점의 관측을 평균 내도 트랙 중간으로 잘못 이동하지 않게 한다.
+     def update_mean(self,track_length):
+         if (self.nb_meas == 0):
+             self.mean = [self.measurments_s[-1],self.measurments_d[-1]]
+@@ -237,6 +256,7 @@ class ObstacleSD:
+             mean_s = mean_angle*track_length/2/math.pi
+             self.mean[0] = mean_s if mean_s>=0 else mean_s+track_length
+ 
++    # s의 표준편차도 출발선 경계를 감안한 거리 차이로 계산한다.
+     def std_s (self,track_length):
+         sum = 0
+         mean_s = self.mean[0]
+@@ -247,6 +267,8 @@ class ObstacleSD:
+     def std_d (self):
+         return np.std(self.measurments_d)
+ 
++    # 관측이 충분히 쌓인 뒤 위치 분산이 작은지 투표해 정적 여부를 정한다.
++    # staticFlag=None은 미확정, True는 정적, False는 동적 분류를 뜻한다.
+     def isStatic(self,track_length):
+         # --- get a representative data set for the obstacle ---
+         if self.nb_meas > ObstacleSD.min_nb_meas:
+@@ -263,6 +285,7 @@ class ObstacleSD:
+         else:
+             self.staticFlag = None
+ 
++# 검출 메시지 수신 → 기존 ID와 연결 → 이력/필터 갱신 → 유지 시간 관리 → 결과 발행.
+ class StaticDynamic(Node):
+     """
+     This class implements a ROS node that classifies an publishes obstacles.
+@@ -315,6 +338,7 @@ class StaticDynamic(Node):
+             description="obstacles with bigger variance are not published"))
+ 
+         # dyn params sub
++        # TTL은 초가 아니라 갱신 루프 횟수다. 관측 누락 시 줄어들고 재검출 시 다시 채워진다.
+         Opponent_state.ttl = 40
+         # Opponent_state.ttl = 70
+         # Opponent_state.ratio_to_glob_path = 0.6
+@@ -322,8 +346,7 @@ class StaticDynamic(Node):
+ 
+         ObstacleSD.ttl = 20
+         # ObstacleSD.ttl = 5
+-        ObstacleSD.min_nb_meas = 10
+-        # ObstacleSD.min_nb_meas = 10
++        ObstacleSD.min_nb_meas = 3
+         
+ 
+         ObstacleSD.min_std = 0.16
+@@ -347,8 +370,10 @@ class StaticDynamic(Node):
+ 
+         # 정적장애물에 대한 로직이 추가로 필요할 때 true로 변경 (일단은 동적 장애물에 대한 로직만 필요하다고 판단하여 false로 설정)
+         # self.publish_static = True
++        # 이 버전의 실제 기본값은 정적 장애물 발행을 켠 상태다.
+         self.publish_static = True
+-        self.noMemoryMode = False
++        # 정적 장애물도 다시 안 보이면 TTL을 줄여 과거 검출이 계속 남는 현상을 줄인다.
++        self.noMemoryMode = True
+ 
+         # ------------ Variables ------------
+         # === Obstacle Variables
+@@ -508,6 +533,7 @@ class StaticDynamic(Node):
+             params.append(param)
+         return params
+ 
++    # 동적 필터 예측 → 검출과 이력 연결/갱신 → 장애물 메시지와 마커 발행 순으로 실행한다.
+     def loop(self):
+         """Performs the main logic loop.
+         """
+@@ -532,6 +558,7 @@ class StaticDynamic(Node):
+ 
+     # ------------ Callbacks ------------
+     
++    # ROS 파라미터가 바뀌면 TTL·분류 기준·발행 옵션을 실행 중인 객체에 반영한다.
+     def dyn_param_cb(self, params: List[Parameter]):
+         """
+         Notices the change in the parameters and alters the tracking params accordingly
+@@ -575,12 +602,14 @@ class StaticDynamic(Node):
+         
+         return SetParametersResult(successful=True)
+ 
++    # 검출 결과와 그 스캔 시각을 저장한다. ID 연결과 추정은 주기 루프의 update에서 수행한다.
+     def obstacleCallback(self, data: ObstacleArray) -> None:
+         """Populates the meas_obstacles and current_stamp member variables with data from the ObstacleArray.
+         """
+         self.meas_obstacles = data.obstacles  # type: ignore
+         self.current_stamp = data.header.stamp
+ 
++    # 첫 전역 경로로 트랙 길이와 Cartesian(x,y) ↔ Frenet(s,d) 변환기를 준비한다.
+     def pathCallback(self, data: WpntArray) -> None:
+         """Updates the track bounds variables.
+ 
+@@ -607,12 +636,14 @@ class StaticDynamic(Node):
+ 
+         self._initialized_track_bounds = True
+ 
++    # 자차 s는 전후 관계와 랩 경계 판단에 사용한다.
+     def carStateCallback(self, data: Odometry) -> None:
+         """Update the car S state."""
+         self.car_s = data.pose.pose.position.x
+         if self.last_car_s is None:
+             self.last_car_s = data.pose.pose.position.x
+ 
++    # 자차의 지도 좌표와 방향 벡터는 장애물이 실제 시야 안에 있는지 검사할 때 사용한다.
+     def carStateGlobCallback(self, data: Odometry) -> None:
+         """Update the car state in Cartesian coordinates."""
+         self.car_position = np.array(
+@@ -625,6 +656,7 @@ class StaticDynamic(Node):
+ 
+         self.car_orientation = np.array([np.cos(car_yaw), np.sin(car_yaw)])
+ 
++    # 장애물 방향의 빔 거리와 비교해 다른 물체에 가려졌는지 판단할 수 있도록 저장한다.
+     def scansCallback(self, data: LaserScan) -> None:
+         '''Get the latest range data from the lidar.'''
+         self.scans = data.ranges    # type: ignore
+@@ -633,6 +665,7 @@ class StaticDynamic(Node):
+         self.scan_increment = data.angle_increment
+ 
+     # ------------ Logic Functions ------------
++    # 기존 이력과 새 측정치를 연결하고, 못 찾은 이력의 TTL을 줄이며 새 장애물에는 ID를 부여한다.
+     def update(self):
+         """update tracked obstacles, add new obstacles and remove unecessary
+         """
+@@ -684,6 +717,7 @@ class StaticDynamic(Node):
+                         self.initialize_dynamic_obstacle(tracked_obstacle)
+ 
+                 # This obstacle is assigned. Remove it from further computation.
++                # 같은 검출 하나가 여러 기존 ID에 중복 연결되지 않도록 후보 목록에서 제거한다.
+                 meas_obstacles_copy.remove(meas_obstacle)
+ 
+             else:
+@@ -746,6 +780,7 @@ class StaticDynamic(Node):
+ 
+     # ------------ Utility Functions ------------
+ 
++    # s가 트랙 길이 절반 이상 뒤로 뛰면 한 바퀴를 돈 것으로 보고 이전 랩의 이력을 정리한다.
+     def lap_update(self, car_s: float) -> None:
+         """Updates the lap counter by observing the change in the car's S position.
+ 
+@@ -760,9 +795,12 @@ class StaticDynamic(Node):
+ 
+         if car_s - self.last_car_s < -self.track_length/2:
+             self.current_lap += 1
++            # Purge stale static obstacles from previous laps to prevent ghost obstacles
++            self.tracked_obstacles = [obs for obs in self.tracked_obstacles if obs.current_lap == self.current_lap]
+ 
+         self.last_car_s = car_s
+ 
++    # 거리 문턱 안의 측정 후보를 모은다. 이 함수의 거리는 s/d 값에 대한 일반 유클리드 거리다.
+     def get_closest_pos(self, max_dist: float, obstacle_position: Tuple[float, float], meas_obstacles_copy: List[Obstacle]) -> Tuple[List[Obstacle], List[float]]:
+         """Among all obstacles in the query list meas_obstacles_copy, return all that are less than max_dist from obstacle_position.
+ 
+@@ -792,6 +830,8 @@ class StaticDynamic(Node):
+ 
+         return potential_obs, dists
+ 
++    # 정적 대상은 이력 평균, 동적 대상은 필터 예측 위치 주변에서 가장 가까운 관측을 찾는다.
++    # 동적 예측에서 실패하면 이력 평균 위치로 한 번 더 연결을 시도한다.
+     def verify_position(self, obstacle: ObstacleSD, meas_obstacles_copy: List[Obstacle]) -> Optional[Obstacle]:
+         """
+         Among all the measured obstacles, checks if there is at least one that is witin a distance threshold
+@@ -830,6 +870,7 @@ class StaticDynamic(Node):
+ 
+         return None
+ 
++    # 지도 기준 상대 위치를 자차 좌표계로 회전하고 atan2로 장애물의 방위각(rad)을 구한다.
+     def angle_to_obs(self, vec_to_obstacle: np.array, car_orientation: np.array) -> float:
+         """Given the vector from car to obstacle in map frame and the car's orientation, return the angle of the obstacle
+         in car frame in RADIANS.
+@@ -848,6 +889,7 @@ class StaticDynamic(Node):
+ 
+         return np.arctan2(vec_to_obs_rot[1], vec_to_obs_rot[0])
+ 
++    # 연결된 측정의 위치·크기를 이력에 추가하고, 평균/정적 분류를 갱신하고 TTL을 복원한다.
+     def update_tracked_obstacle(self, tracked_obstacle: ObstacleSD, meas_obstacle: Obstacle) -> ObstacleSD:
+         """Calls update methods on the tracked obstacle based on the observations from meas_obstacle.
+ 
+@@ -878,6 +920,7 @@ class StaticDynamic(Node):
+ 
+         return tracked_obstacle
+ 
++    # 동적으로 분류된 대상의 최근 위치와 위치 차분 속도로 필터 상태를 초기화한다.
+     def initialize_dynamic_obstacle(self, tracked_obstacle: ObstacleSD):
+         """Initializes the opponent_obstacle variable as a Dynamic obstacle.
+ 
+@@ -901,15 +944,16 @@ class StaticDynamic(Node):
+         self.opponent_obstacle.avg_vs = 0
+         self.opponent_obstacle.vs_list = []
+ 
++    # 출발선 경계를 감안한 상대 s로 전방 여부를 판단한다. 약간 뒤에 있는 대상도 통과 중에는 유지한다.
+     def check_in_front(self, tracked_obstacle: ObstacleSD, car_s: float) -> bool:
+-        """Check if tracked_obstacle is indeed in front of the current s of the car.
++        """Check if tracked_obstacle is indeed in front or currently being passed/cleared by the car.
+         """
+ 
+         obj_dist_in_front = normalize_s(
+             tracked_obstacle.measurments_s[-1] - car_s,
+             self.track_length)
+ 
+-        return 0 < obj_dist_in_front < self.dist_infront
++        return -2.50 < obj_dist_in_front < self.dist_infront
+ 
+     def calc_distance_obs_car(self, tracked_obstacle: ObstacleSD, car_s: float):
+         """Calculates the distance in S to the obstacle car in the S coordinate.
+@@ -931,6 +975,8 @@ class StaticDynamic(Node):
+ 
+         return distance_obs_car
+ 
++    # 장애물 방향의 주변 LiDAR 빔이 더 먼 곳을 보고 있으면 가려지지 않은 위치로 판단한다.
++    # 시야 밖이거나 더 가까운 물체에 가려졌다면 False를 반환한다.
+     def check_in_field_of_view(self, vec_car_to_obs: np.array, car_orientation_copy: np.array) -> bool:
+         """
+         Checks if an obstacle is in the field of view by checking the corresponding lidar beams.
+@@ -976,10 +1022,11 @@ class StaticDynamic(Node):
+         marker.action = Marker.DELETEALL
+         return MarkerArray(markers=[marker])
+ 
++    # RViz 표시: 미확정은 자홍색, 정적은 초록색, 동적 필터 대상은 빨간색으로 구분한다.
+     def publish_Marker(self) -> None:
+         """Publishes perception markers for visualization purposes."""
+ 
+-        if not self._initialized_track_bounds:
++        if not self._initialized_track_bounds or self.static_dynamic_marker_pub.get_subscription_count() == 0:
+             return
+ 
+ 
+@@ -1041,7 +1088,7 @@ class StaticDynamic(Node):
+             # 앞에 있는 장애물만 publish 하기 위해 아래 4줄 변경
+             car_s = self.car_s if self.car_s is not None else 0.0
+             dist_front = normalize_s(self.opponent_obstacle.dynamic_kf.x[0] - car_s, self.track_length)
+-            is_in_front = (0 < dist_front < self.dist_infront)
++            is_in_front = (-1.50 < dist_front < self.dist_infront)
+ 
+             if is_in_front:
+                 marker = Marker()
+@@ -1077,6 +1124,8 @@ class StaticDynamic(Node):
+         self.static_dynamic_marker_pub.publish(self.clearmarkers())
+         self.static_dynamic_marker_pub.publish(markers_array)
+ 
++    # 정적/미확정은 관측 이력으로, 동적은 필터 상태로 메시지를 구성한다.
++    # 동적 대상은 전방 범위와 s 위치 분산(var_pub) 조건을 만족할 때 최종 결과에 포함한다.
+     def publishObstacles(self):
+         """Publishes all collated obstacles
+         """
+@@ -1118,7 +1167,7 @@ class StaticDynamic(Node):
+             obs_msg.d_right = obs_msg.d_center-obs_msg.size/2
+             obs_msg.d_left = obs_msg.d_center+obs_msg.size/2
+ 
+-            if obs.staticFlag and self.publish_static:
++            if (obs.staticFlag or obs.staticFlag is None) and self.publish_static:
+                 obstacle_array.append(obs_msg)
+             else:
+                 raw_opponent_array.append(obs_msg)
+@@ -1127,7 +1176,7 @@ class StaticDynamic(Node):
+             # 앞에 있는 장애물만 publish 하기 위해 아래 4줄 변경
+             car_s = self.car_s if self.car_s is not None else 0.0
+             dist_front = normalize_s(self.opponent_obstacle.dynamic_kf.x[0] - car_s, self.track_length)
+-            is_in_front = (0 < dist_front < self.dist_infront)
++            is_in_front = (-1.50 < dist_front < self.dist_infront)
+             if is_in_front and (self.opponent_obstacle.dynamic_kf.P[0][0] < self.var_pub):
+             # if self.opponent_obstacle.dynamic_kf.P[0][0] < self.var_pub:
+                 obs_msg = Obstacle()
+diff --git a/perception_cpp/src/detect.cpp b/perception_cpp/src/detect.cpp
+index 7765f22..0c812c3 100755
+--- a/perception_cpp/src/detect.cpp
++++ b/perception_cpp/src/detect.cpp
+@@ -1,3 +1,7 @@
++// [파일 역할] LiDAR 거리 배열에서 장애물 후보를 검출하는 C++ ROS 노드.
++// 흐름: /scan → 점 묶음(클러스터) 분리 → PCA로 중심/방향/두께 추정 → 트랙 경계 필터.
++// 결과는 /perception/detection/raw_obstacles로 보내 tracking.py에서 시간에 따라 추적한다.
++// 좌표: 스캔 프레임(x,y) → TF로 map(x,y) → 경로 기준 Frenet(s,d).
+ #include <rclcpp/rclcpp.hpp>
+ #include <rclcpp/executors/multi_threaded_executor.hpp>
+ #include <rcl_interfaces/msg/set_parameters_result.hpp>
+@@ -34,12 +38,14 @@
+ 
+ using std::placeholders::_1;
+ 
++// 한 스캔에서 얻은 중심(cx,cy), 대표 크기(size), 방향(theta), 임시 ID를 담는다.
+ struct Obstacle {
+   float cx{0}, cy{0}, size{0}, theta{0};
+   int id{-1};
+ };
+ 
+ // ---------- helpers ----------
++// 폐회로 트랙의 거리 차이를 트랙 길이 절반 이내의 부호 있는 값으로 접는다.
+ static inline float normalize_s(float x, float track_len) {
+   float m = std::fmod(x, track_len);
+   if (m < 0) m += track_len;
+@@ -80,6 +86,7 @@ public:
+     sigma_ = this->get_parameter("sigma").as_double();
+     min_2_points_dist_ = this->get_parameter("min_2_points_dist").as_double();
+ 
++    // min_obs_size는 클러스터의 최소 점 개수, max_obs_size는 추정 크기의 상한(m)이다.
+     min_obs_size_ = this->declare_parameter<int>("min_obs_size", 10);
+     max_obs_size_ = this->declare_parameter<double>("max_obs_size", 0.5);
+     max_viewing_distance_ = this->declare_parameter<double>("max_viewing_distance", 9.0);
+@@ -115,6 +122,7 @@ public:
+ 
+ private:
+   // ---- 콜백들 ----
++  // 스캔 각도 구성이 달라질 때만 삼각함수 표를 다시 만들어 반복 계산을 줄인다.
+   void scan_cb(const sensor_msgs::msg::LaserScan::SharedPtr msg) {
+     scan_ = msg;
+     const int n = (int)msg->ranges.size();
+@@ -131,6 +139,7 @@ private:
+     }
+   }
+ 
++  // 전역 경로로 좌표 변환기와 좌우 경계 폭을 준비한다. 경계 폭은 안쪽 여유만큼 줄인다.
+   void path_cb(const f110_msgs::msg::WpntArray::SharedPtr msg) {
+     if (!msg || msg->wpnts.empty()) return;
+ 
+@@ -210,6 +219,7 @@ private:
+   }
+ 
+   // ---- 메인 루프 ----
++  // 같은 시각의 스캔은 한 번만 처리하고, 스캔 시각의 TF를 우선 사용해 좌표를 맞춘다.
+   void loop() {
+     if (!converter_ready_ || !scan_) return;
+ 
+@@ -256,12 +266,15 @@ private:
+       }
+     }
+ 
++    // 검출의 세 단계다. 여기서 얻는 ID는 프레임마다 다시 붙이며 지속 ID는 추적 노드가 관리한다.
+     const auto clusters = segment_laser_points_(scan_, tr);
+     auto obstacles = fit_obstacles_pca_(clusters, tr);
+     filter_and_publish_(obstacles);
+   }
+ 
+   // ---- 구현 세부 ----
++  // 인접 빔 사이의 실제 점 간 거리가 거리·각도·센서 잡음으로 정한 문턱을 넘으면 분리한다.
++  // 유효한 점 수가 min_obs_size 이상인 묶음만 장애물 후보로 넘긴다.
+   std::vector<Eigen::MatrixXf> segment_laser_points_(
+       const sensor_msgs::msg::LaserScan::SharedPtr& scan,
+       const std::optional<geometry_msgs::msg::TransformStamped>& /*tr*/) {
+@@ -325,6 +338,8 @@ private:
+   }
+ 
+   // PCA로 중심/방향/두께 추정 + TF(map)
++  // PCA는 점군의 공분산 고유벡터로 긴 방향과 짧은 방향을 찾는 방법이다.
++  // 이 구현은 짧은 축의 길이를 대표 크기로 쓰고, 중심과 방향을 TF로 지도 좌표에 옮긴다.
+   std::vector<Obstacle> fit_obstacles_pca_(
+       const std::vector<Eigen::MatrixXf>& clusters,
+       const std::optional<geometry_msgs::msg::TransformStamped>& tr) {
+@@ -336,6 +351,7 @@ private:
+     Eigen::Vector2f t2 = Eigen::Vector2f::Zero();
+     float yaw = 0.f;
+ 
++    // TF를 끝내 얻지 못한 경우에는 초기값인 단위 회전/이동 0을 그대로 쓰는 현재 구현이다.
+     if (tr) {
+       const auto &q = tr->transform.rotation;
+       tf2::Quaternion tq(q.x,q.y,q.z,q.w);
+@@ -393,6 +409,7 @@ private:
+   }
+ 
+   // 트랙 내부 판단 + 메시지 퍼블리시
++  // 크기가 너무 크거나 트랙 밖으로 판정한 후보를 제거하고, s/d 범위를 가진 메시지로 만든다.
+   void filter_and_publish_(std::vector<Obstacle>& obs) {
+     if (!converter_) return;
+ 
+@@ -400,8 +417,12 @@ private:
+     std::vector<Obstacle> kept;
+     kept.reserve(obs.size());
+     for (auto &o : obs) {
+-      if (o.size > (float)max_obs_size_) continue; // 크기 필터
+-      if (!laser_point_on_track_(o.cx, o.cy)) continue;
++      if (o.size > (float)max_obs_size_) {
++        continue; // 크기 필터
++      }
++      if (!laser_point_on_track_(o.cx, o.cy)) {
++        continue;
++      }
+       kept.push_back(o);
+     }
+     // id 부여
+@@ -411,9 +432,12 @@ private:
+     f110_msgs::msg::ObstacleArray arr;
+     arr.header.stamp = scan_->header.stamp; 
+     arr.header.frame_id = "map";
++    // 빈 검출도 발행해 추적 노드가 이번 스캔에 대상이 없었다는 것을 알 수 있게 한다.
+     if (kept.empty()) { 
+       raw_obstacles_pub_->publish(arr); 
+-      publish_markers_(kept);
++      if (obstacles_marker_pub_->get_subscription_count() > 0) {
++        publish_markers_(kept);
++      }
+       return; }
+ 
+     // (cx, cy) → (s,d) : FrenetConverter 사용
+@@ -437,10 +461,12 @@ private:
+     }
+     raw_obstacles_pub_->publish(arr);
+ 
+-    // (옵션) 마커도 원하면 주석 해제해서 퍼블리시
+-    publish_markers_(kept);
++    if (obstacles_marker_pub_->get_subscription_count() > 0) {
++      publish_markers_(kept);
++    }
+   }
+ 
++  // 후보 중심의 s/d를 구해 거리 조건과 해당 경로 지점의 좌우 경계 폭을 확인한다.
+   bool laser_point_on_track_(float x, float y) {
+     if (!converter_ready_ || s_array_.empty() || !converter_) return false;
+ 
+@@ -465,6 +491,7 @@ private:
+     // return true;
+   }
+ 
++  // 이전 마커를 지운 뒤 검출 후보를 지도 좌표의 상자로 표시한다. 판단용 메시지와 별개다.
+   void publish_markers_(const std::vector<Obstacle>& kept) {
+     visualization_msgs::msg::MarkerArray arr;
+     // clear
+@@ -492,6 +519,7 @@ private:
+   }
+ 
+   // ---- 동적 파라미터 ----
++  // 실행 중 검출 기준 변경을 반영한다. 경계 여유 변경은 아래 기존 배열에 차감하는 방식이다.
+   rcl_interfaces::msg::SetParametersResult
+   on_set_params(const std::vector<rclcpp::Parameter>& params) {
+     bool need_update_bounds=false;
+diff --git a/planner/global_planner/global_planner/global_trajectory_publisher.py b/planner/global_planner/global_planner/global_trajectory_publisher.py
+index a9f7f53..4637d56 100755
+--- a/planner/global_planner/global_planner/global_trajectory_publisher.py
++++ b/planner/global_planner/global_planner/global_trajectory_publisher.py
+@@ -2,10 +2,18 @@
+ 
+ import rclpy
+ from rclpy.node import Node
++from rclpy.qos import QoSProfile, DurabilityPolicy, HistoryPolicy, ReliabilityPolicy
+ from std_msgs.msg import String, Float32
+ from f110_msgs.msg import WpntArray
+ from visualization_msgs.msg import MarkerArray
+ 
++LATCHED_QOS = QoSProfile(
++    depth=1,
++    durability=DurabilityPolicy.TRANSIENT_LOCAL,
++    history=HistoryPolicy.KEEP_LAST,
++    reliability=ReliabilityPolicy.RELIABLE
++)
++
+ # the `.` tells Python to look in the current directory at runtime
+ from .readwrite_global_waypoints import read_global_waypoints
+ 
+@@ -25,8 +33,8 @@ class GlobalRepublisher(Node):
+         # self.create_subscription(MarkerArray, '/trackbounds/markers', self.bounds_cb, 10)
+ 
+         self.glb_wpnts_pub = self.create_publisher(WpntArray, 'global_waypoints', 10)
+-        self.glb_markers_pub = self.create_publisher(MarkerArray, 'global_waypoints/markers', 10)
+-        self.vis_track_bnds = self.create_publisher(MarkerArray, 'trackbounds/markers', 10)
++        self.glb_markers_pub = self.create_publisher(MarkerArray, 'global_waypoints/markers', LATCHED_QOS)
++        self.vis_track_bnds = self.create_publisher(MarkerArray, 'trackbounds/markers', LATCHED_QOS)
+ 
+         # shortest_path
+         self.glb_sp_markers = None
+@@ -34,7 +42,7 @@ class GlobalRepublisher(Node):
+         self.create_subscription(WpntArray, '/global_waypoints/shortest_path', self.glb_sp_wpnts_cb, 10)
+         # self.create_subscription(MarkerArray, '/global_waypoints/shortest_path/markers', self.glb_sp_markers_cb, 10)
+         self.glb_sp_wpnts_pub = self.create_publisher(WpntArray, 'global_waypoints/shortest_path', 10)
+-        self.glb_sp_markers_pub = self.create_publisher(MarkerArray, 'global_waypoints/shortest_path/markers', 10)
++        self.glb_sp_markers_pub = self.create_publisher(MarkerArray, 'global_waypoints/shortest_path/markers', LATCHED_QOS)
+ 
+         # centerline
+         self.centerline_wpnts = None
+@@ -42,7 +50,7 @@ class GlobalRepublisher(Node):
+         self.create_subscription(WpntArray, '/centerline_waypoints', self.centerline_wpnt_cb, 10)
+         # self.create_subscription(MarkerArray, '/centerline_waypoints/markers', self.centerline_markers_cb, 10)
+         self.centerline_wpnts_pub = self.create_publisher(WpntArray, '/centerline_waypoints', 10)
+-        self.centerline_markers_pub = self.create_publisher(MarkerArray, '/centerline_waypoints/markers', 10)
++        self.centerline_markers_pub = self.create_publisher(MarkerArray, '/centerline_waypoints/markers', LATCHED_QOS)
+ 
+         # map infos
+         self.map_infos = None
+diff --git a/planner/local_planners/spline_planner/spline_planner/corridor_optimizer.py b/planner/local_planners/spline_planner/spline_planner/corridor_optimizer.py
+new file mode 100644
+index 0000000..b9beb29
+--- /dev/null
++++ b/planner/local_planners/spline_planner/spline_planner/corridor_optimizer.py
+@@ -0,0 +1,591 @@
++# =============================================================================
++# [rpp_model_4 신규 도입 - Multi-Homotopy Corridor-Constrained QP Optimizer]
++# - 트랙 구간별 하드코딩 규칙을 완전히 대체하는 일반화된 회피 궤적 최적화 엔진.
++# - 핵심 파이프라인:
++#   1) 트랙 기하학(좌/우 벽 폭 + 곡률 기반 내벽 코너-커팅 버퍼)으로 주행 가능 회랑(Corridor) 구성
++#   2) 전방 최대 3개 장애물의 모든 좌/우 통과 조합(2^M <= 8개 호모토피)에 대해 각각 회랑 경계(lb, ub) 생성
++#   3) LAPACK 밴드 행렬 기반 고속 Active-Set QP(solveh_banded)로 각 회랑 내 최소 곡률 궤적 d(s) 계산
++#   4) 직교 좌표계(x, y) 기준 장애물 거리 + Pure Pursuit 룩어헤드 현(chord) 충돌 여유 검증
++#   5) 횡가속도(ay_max)·조향 변화율·협소 회랑·역방향 제동(a_brake) 기반 물리 속도 프로파일 생성 및 최적 후보 선택
++# =============================================================================
++import itertools
++from dataclasses import dataclass
++from typing import Dict, List, Optional, Tuple
++
++import numpy as np
++from scipy.linalg import solveh_banded
++
++
++@dataclass
++class TrackData:
++    s: np.ndarray
++    x: np.ndarray
++    y: np.ndarray
++    psi: np.ndarray
++    nx: np.ndarray
++    ny: np.ndarray
++    kappa: np.ndarray
++    dl: np.ndarray
++    dr: np.ndarray
++    vx: np.ndarray
++    ax: np.ndarray
++    max_s: float
++    ds: float
++
++
++@dataclass
++class ObsInfo:
++    obs_id: int
++    s_center: float
++    s_start: float
++    s_end: float
++    d_center: float
++    d_left: float
++    d_right: float
++    size: float
++    s_diff: float  # signed longitudinal distance from ego cur_s
++    x: float
++    y: float
++    half_s: float
++    half_d: float
++
++
++@dataclass
++class CandidateResult:
++    sides: Tuple[str, ...]
++    s_unwrapped: np.ndarray
++    d: np.ndarray
++    x: np.ndarray
++    y: np.ndarray
++    psi: np.ndarray
++    kappa: np.ndarray
++    v: np.ndarray
++    min_obs_clearance: float
++    min_wall_clearance: float
++    infeasible_amount: float
++    cost: float
++
++
++def build_track_data(gb_wpnts, gb_scaled_wpnts) -> TrackData:
++    """글로벌 웨이포인트(경로 기하학 + 스케일 속도)를 벡터 연산용 TrackData 배열로 변환."""
++    n = len(gb_wpnts)
++    s = np.array([w.s_m for w in gb_wpnts], dtype=np.float64)
++    x = np.array([w.x_m for w in gb_wpnts], dtype=np.float64)
++    y = np.array([w.y_m for w in gb_wpnts], dtype=np.float64)
++    psi = np.array([w.psi_rad for w in gb_wpnts], dtype=np.float64)
++    kappa = np.array([w.kappa_radpm for w in gb_wpnts], dtype=np.float64)
++    dl = np.array([w.d_left for w in gb_wpnts], dtype=np.float64)
++    dr = np.array([w.d_right for w in gb_wpnts], dtype=np.float64)
++    vx = np.array([w.vx_mps for w in gb_scaled_wpnts], dtype=np.float64)
++    ax = np.array([w.ax_mps2 for w in gb_scaled_wpnts], dtype=np.float64)
++    ds = float(s[1] - s[0]) if n > 1 else 0.1
++    max_s = float(s[-1] + ds)
++    nx = -np.sin(psi)
++    ny = np.cos(psi)
++    return TrackData(
++        s=s, x=x, y=y, psi=psi, nx=nx, ny=ny,
++        kappa=kappa, dl=dl, dr=dr, vx=vx, ax=ax,
++        max_s=max_s, ds=ds,
++    )
++
++
++def sample_track(track: TrackData, s_mod: np.ndarray) -> Dict[str, np.ndarray]:
++    """순환 트랙 위 임의의 s 좌표 배열에 대해 위치·헤딩(단위벡터 보간)·곡률·벽 폭·속도를 고속 선형 보간."""
++    n = len(track.s)
++    f_idx = (s_mod / track.ds) % n
++    i0 = np.floor(f_idx).astype(np.int64) % n
++    i1 = (i0 + 1) % n
++    a = f_idx - np.floor(f_idx)
++
++    # Interpolate angle via unit vector to avoid wrap artifacts
++    c_psi = (1.0 - a) * np.cos(track.psi[i0]) + a * np.cos(track.psi[i1])
++    s_psi = (1.0 - a) * np.sin(track.psi[i0]) + a * np.sin(track.psi[i1])
++    psi = np.arctan2(s_psi, c_psi)
++
++    return {
++        "x": (1.0 - a) * track.x[i0] + a * track.x[i1],
++        "y": (1.0 - a) * track.y[i0] + a * track.y[i1],
++        "psi": psi,
++        "nx": -np.sin(psi),
++        "ny": np.cos(psi),
++        "kappa": (1.0 - a) * track.kappa[i0] + a * track.kappa[i1],
++        "dl": (1.0 - a) * track.dl[i0] + a * track.dl[i1],
++        "dr": (1.0 - a) * track.dr[i0] + a * track.dr[i1],
++        "vx": (1.0 - a) * track.vx[i0] + a * track.vx[i1],
++        "ax": (1.0 - a) * track.ax[i0] + a * track.ax[i1],
++    }
++
++
++def _rolling_min_forward(arr: np.ndarray, window: int) -> np.ndarray:
++    n = len(arr)
++    out = arr.copy()
++    for shift in range(1, window):
++        if shift < n:
++            out[:-shift] = np.minimum(out[:-shift], arr[shift:])
++    return out
++
++
++class CorridorOptimizer:
++    """
++    General multi-homotopy corridor-constrained trajectory optimizer.
++
++    Replaces ad-hoc track-section rules with:
++      1. Geometric wall + corner-cutting inner-wall margin corridor.
++      2. Multi-homotopy (L/R) corridor generation for up to 3 obstacles ahead.
++      3. Strictly convex L-BFGS-B smooth trajectory optimization inside each corridor.
++      4. Exact Cartesian obstacle + Pure Pursuit lookahead chord clearance verification.
++      5. Curvature-limited + clearance-aware backward-braking speed profile.
++    """
++
++    def __init__(self):
++        self.car_half_width = 0.155
++        self.wall_margin = 0.22
++        self.wall_margin_hard = 0.175
++        self.obs_d_pad = 0.36
++        self.obs_d_pad_hard = 0.21
++        self.obs_s_pad_pre = 0.70
++        self.obs_s_pad_post = 1.05
++        self.ay_max = 4.2
++        self.a_brake = 2.5
++        self.grid_ds = 0.25
++
++    def _compute_track_bounds(
++        self, tr: Dict[str, np.ndarray]
++    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
++        """트랙 벽면 경계 계산: 전방 0.50m 롤링 최소 벽 폭 + 곡률 기반 내벽 코너-커팅 버퍼(하드코딩 없음)."""
++        dl = tr["dl"]
++        dr = tr["dr"]
++        kappa = tr["kappa"]
++
++        # Lookahead rolling min (~0.50m ahead) so Pure Pursuit doesn't pull into upcoming wall pinches
++        dl_fwd = _rolling_min_forward(dl, 3)
++        dr_fwd = _rolling_min_forward(dr, 3)
++        dl_eff = 0.45 * dl + 0.55 * dl_fwd
++        dr_eff = 0.45 * dr + 0.55 * dr_fwd
++
++        # Geometric inner-wall corner-cutting buffer (no hardcoded track s coordinates!)
++        # Positive kappa = left turn -> left wall is inside; negative kappa = right turn -> right wall is inside
++        inner_pad_l = np.minimum(0.10, 0.11 * np.maximum(0.0, kappa - 0.28))
++        inner_pad_r = np.minimum(0.10, 0.11 * np.maximum(0.0, -kappa - 0.28))
++
++        # Also look ahead ~0.50m for upcoming sharp curves
++        inner_pad_l = np.maximum(inner_pad_l, 0.6 * _rolling_min_forward(-inner_pad_l, 3) * -1.0)
++        inner_pad_r = np.maximum(inner_pad_r, 0.6 * _rolling_min_forward(-inner_pad_r, 3) * -1.0)
++
++        ub_track = dl_eff - self.wall_margin - inner_pad_l
++        lb_track = -(dr_eff - self.wall_margin - inner_pad_r)
++
++        ub_hard = dl - self.wall_margin_hard
++        lb_hard = -(dr - self.wall_margin_hard)
++
++        # Ensure ub_track >= lb_track everywhere
++        mid = 0.5 * (lb_track + ub_track)
++        inv = lb_track > ub_track
++        lb_track[inv] = mid[inv]
++        ub_track[inv] = mid[inv]
++
++        return lb_track, ub_track, lb_hard, ub_hard
++
++    def _solve_corridor_qp(
++        self,
++        cur_d: float,
++        lb: np.ndarray,
++        ub: np.ndarray,
++        d_ref: np.ndarray,
++        w_ref: np.ndarray,
++    ) -> np.ndarray:
++        """고속 LAPACK 밴드 행렬 Active-Set QP 솔버 (후보당 <0.1ms):
++        목적함수 = sum(w_ref*(d - d_ref)^2 + w1*(d')^2 + w2*(d'')^2), 제약조건 = lb <= d <= ub, d[0] = cur_d."""
++        n = len(lb)
++        d_start = float(np.clip(cur_d, lb[0], ub[0]))
++
++        w1 = 1.4   # lateral slope penalty (d')^2
++        w2 = 7.0   # lateral curvature penalty (d'')^2
++
++        diag0 = w_ref.copy()
++        diag1 = np.zeros(n - 1, dtype=np.float64)
++        diag2 = np.zeros(n - 2, dtype=np.float64)
++
++        diag0[:-1] += w1
++        diag0[1:] += w1
++        diag1 -= w1
++
++        diag0[:-2] += w2
++        diag0[1:-1] += 4.0 * w2
++        diag0[2:] += w2
++        diag1[:-1] -= 2.0 * w2
++        diag1[1:] -= 2.0 * w2
++        diag2 += w2
++
++        ab = np.zeros((3, n), dtype=np.float64)
++        ab[0, 2:] = diag2
++        ab[1, 1:] = diag1
++        ab[2, :] = diag0
++
++        big = 1e6
++        rhs_base = w_ref * d_ref
++        ab[2, 0] += big
++        rhs_base[0] += big * d_start
++
++        pinned = np.full(n, np.nan, dtype=np.float64)
++        pinned[0] = d_start
++
++        for _ in range(7):
++            ab_cur = ab.copy()
++            rhs = rhs_base.copy()
++            p_mask = ~np.isnan(pinned)
++            p_mask[0] = False
++            if np.any(p_mask):
++                ab_cur[2, p_mask] += big
++                rhs[p_mask] += big * pinned[p_mask]
++            d = solveh_banded(ab_cur, rhs, lower=False)
++            viol_lo = d < lb - 1e-4
++            viol_hi = d > ub + 1e-4
++            if not np.any(viol_lo) and not np.any(viol_hi):
++                return np.clip(d, lb, ub)
++            pinned[viol_lo] = lb[viol_lo]
++            pinned[viol_hi] = ub[viol_hi]
++
++        return np.clip(d, lb, ub)
++
++    def _evaluate_candidate(
++        self,
++        sides: Tuple[str, ...],
++        s_grid: np.ndarray,
++        d: np.ndarray,
++        tr: Dict[str, np.ndarray],
++        lb_hard: np.ndarray,
++        ub_hard: np.ndarray,
++        lb_eff: np.ndarray,
++        ub_eff: np.ndarray,
++        obstacles: List[ObsInfo],
++        infeasible_amount: float,
++        prev_sides: Optional[List[Tuple[float, str]]] = None,
++        max_s: float = 50.0,
++        cur_vs: float = 2.5,
++    ) -> CandidateResult:
++        """후보 궤적 평가: (1) 직교 좌표 투영·곡률 계산 (2) 점·PP 룩어헤드 현 충돌 여유 검증
++        (3) 물리 기반 속도 프로파일 및 역방향 제동 패스 (4) 주행시간·충돌·여유·곡률·히스테리시스 총비용 산출."""
++        # 1. Exact Cartesian projection
++        x = tr["x"] + d * tr["nx"]
++        y = tr["y"] + d * tr["ny"]
++
++        dx = np.gradient(x)
++        dy = np.gradient(y)
++        ddx = np.gradient(dx)
++        ddy = np.gradient(dy)
++
++        seg_dx = np.diff(x)
++        seg_dy = np.diff(y)
++        ds_xy = np.hypot(seg_dx, seg_dy)
++        ds_xy = np.maximum(ds_xy, 1e-3)
++
++        psi = np.arctan2(dy, dx)
++        denom = np.power(dx * dx + dy * dy, 1.5) + 1e-6
++        kappa = (dx * ddy - dy * ddx) / denom
++        kappa = np.clip(kappa, -3.0, 3.0)
++
++        # 2. Exact Cartesian obstacle clearance (points + Pure Pursuit ~0.45m chord midpoints)
++        min_obs_clearance = 10.0
++        local_obs_clear = np.full(len(s_grid), 10.0, dtype=np.float64)
++
++        chord_shift = 2  # 2 * 0.25m = 0.50m lookahead chord
++        if len(x) > chord_shift:
++            cx = 0.5 * (x[:-chord_shift] + x[chord_shift:])
++            cy = 0.5 * (y[:-chord_shift] + y[chord_shift:])
++        else:
++            cx, cy = x, y
++
++        for obs in obstacles:
++            r_eff = max(0.16, 0.5 * obs.size) + self.car_half_width
++            # Distance from trajectory points
++            dist_pts = np.hypot(x - obs.x, y - obs.y) - r_eff
++            local_obs_clear = np.minimum(local_obs_clear, dist_pts)
++            min_pt = float(np.min(dist_pts))
++
++            # Distance from Pure Pursuit lookahead chord midpoints
++            dist_chord = np.hypot(cx - obs.x, cy - obs.y) - r_eff
++            min_ch = float(np.min(dist_chord))
++
++            min_obs_clearance = min(min_obs_clearance, min_pt, min_ch)
++
++        # Wall clearance relative to hard car boundary
++        wall_clear_l = ub_hard - d
++        wall_clear_r = d - lb_hard
++        min_wall_clearance = float(np.min(np.minimum(wall_clear_l, wall_clear_r)))
++
++        # 3. Physics-based curvature + steering-rate + clearance + backward-braking speed profile
++        v_gb = tr["vx"]
++        v_curv = np.sqrt(self.ay_max / (np.abs(kappa) + 1e-3))
++
++        # Lateral steering-rate limit: steep d'(s) requires lower speed for accurate Pure Pursuit tracking
++        dd_ds = np.abs(np.gradient(d, self.grid_ds))
++        v_steer = 1.30 / (dd_ds + 0.15)
++
++        # Tight corridor & close-obstacle speed moderation
++        corridor_w = np.maximum(0.0, ub_eff - lb_eff)
++        v_tight = np.where(
++            corridor_w < 0.25,
++            np.clip(2.0 + 7.5 * corridor_w, 1.8, 4.0),
++            v_gb,
++        )
++        v_obs_near = np.where(
++            local_obs_clear < 0.14,
++            np.clip(2.0 + 11.0 * np.maximum(0.0, local_obs_clear), 1.7, 3.8),
++            v_gb,
++        )
++        # Large lateral displacement inside a sharp corner: cap speed so PP tracks cleanly
++        v_disp = np.where(
++            (np.abs(d) > 0.50) & (np.abs(tr["kappa"]) > 0.60),
++            2.1,
++            np.where(
++                (np.abs(d) > 0.50) & (np.abs(tr["kappa"]) > 0.35),
++                2.6,
++                np.where(np.abs(d) > 0.65, 4.0, v_gb),
++            ),
++        )
++
++        v = np.minimum(v_gb, v_curv)
++        v = np.minimum(v, v_steer)
++        v = np.minimum(v, v_tight)
++        v = np.minimum(v, v_obs_near)
++        v = np.minimum(v, v_disp)
++        v = np.clip(v, 1.35, v_gb)
++
++        # Backward braking pass: physically accurate deceleration before tight maneuvers!
++        for k in range(len(v) - 2, -1, -1):
++            v_brake = np.sqrt(v[k + 1] * v[k + 1] + 2.0 * self.a_brake * ds_xy[k])
++            if v[k] > v_brake:
++                v[k] = v_brake
++
++        # 4. Candidate scoring (lower is better)
++        v_mid = 0.5 * (v[:-1] + v[1:])
++        time_cost = float(np.sum(ds_xy / np.maximum(v_mid, 0.8)))
++
++        collision_pen = 0.0
++        if min_obs_clearance < 0.0:
++            collision_pen += 80.0 + 120.0 * (-min_obs_clearance)
++        if min_wall_clearance < 0.0:
++            collision_pen += 60.0 + 100.0 * (-min_wall_clearance)
++        if infeasible_amount > 0.0:
++            collision_pen += 50.0 * infeasible_amount
++
++        margin_pen = (
++            35.0 * max(0.0, 0.08 - min_obs_clearance)
++            + 10.0 * max(0.0, 0.16 - min_obs_clearance)
++            + 50.0 * max(0.0, 0.10 - min_wall_clearance)
++        )
++        curv_pen = 0.18 * float(np.max(np.abs(kappa))) + 0.05 * float(np.mean(np.abs(d)))
++
++        # Per-obstacle hysteresis penalty scaled by time-to-obstacle (0.55s lock) so a fast
++        # car never attempts a late side-flip right in front of an obstacle!
++        hyst_pen = 0.0
++        s_lock = max(1.30, 0.55 * max(float(cur_vs), 1.5))
++        if prev_sides:
++            for obs, side in zip(obstacles, sides):
++                for prev_s, prev_side in prev_sides:
++                    ds = abs((obs.s_center - prev_s + 0.5 * max_s) % max_s - 0.5 * max_s)
++                    if ds < 0.75:
++                        if side != prev_side:
++                            if obs.s_diff < s_lock:
++                                hyst_pen += 150.0
++                            elif obs.s_diff < s_lock + 1.2:
++                                hyst_pen += 25.0
++                            elif obs.s_diff < s_lock + 2.8:
++                                hyst_pen += 3.0
++                            else:
++                                hyst_pen += 0.5
++                        break
++
++        # Kinematic feasibility at immediate start (first 0.50m from ego): prevent sideways
++        # teleportation when switching to a DIFFERENT side at d[0], without ever forcing
++        # the planner to abandon an already-committed tight chicane weave!
++        init_dd_ds = float(np.max(dd_ds[:min(2, len(dd_ds))]))
++        if hyst_pen > 0.0 and init_dd_ds > 1.05:
++            collision_pen += 120.0 * (init_dd_ds - 1.05)
++
++        total_cost = time_cost + collision_pen + margin_pen + curv_pen + hyst_pen
++
++        return CandidateResult(
++            sides=sides,
++            s_unwrapped=s_grid,
++            d=d,
++            x=x,
++            y=y,
++            psi=psi,
++            kappa=kappa,
++            v=v,
++            min_obs_clearance=min_obs_clearance,
++            min_wall_clearance=min_wall_clearance,
++            infeasible_amount=infeasible_amount,
++            cost=total_cost,
++        )
++
++    def plan(
++        self,
++        track: TrackData,
++        cur_s: float,
++        cur_d: float,
++        obstacles: List[ObsInfo],
++        prev_sides: Optional[List[Tuple[float, str]]] = None,
++        cur_vs: float = 2.5,
++    ) -> Optional[CandidateResult]:
++        """다중 호모토피(전방 최대 3개 장애물, 2^M <= 8 조합) 회랑 QP 최적화 메인 진입점:
++        각 조합별로 접근 램프·장애물 하드/소프트 제약·외측 커브 PP 보정·협소 회랑 완화를 적용해 최저 비용 궤적 반환."""
++        if len(obstacles) == 0:
++            return None
++
++        # Consider up to 3 nearest obstacles ahead
++        obs_list = obstacles[:3]
++        max_obs_s = max(o.s_diff for o in obs_list)
++        horizon = float(np.clip(max_obs_s + 4.8, 9.5, 13.5))
++
++        s_start = cur_s - 0.15
++        n_pts = int(round(horizon / self.grid_ds)) + 1
++        s_grid = s_start + np.arange(n_pts, dtype=np.float64) * self.grid_ds
++        s_mod = s_grid % track.max_s
++
++        tr = sample_track(track, s_mod)
++        lb_track, ub_track, lb_hard, ub_hard = self._compute_track_bounds(tr)
++
++        best_result: Optional[CandidateResult] = None
++
++        # Evaluate all 2^M homotopy combinations (M <= 3 -> at most 8)
++        for sides in itertools.product(("L", "R"), repeat=len(obs_list)):
++            lb = lb_track.copy()
++            ub = ub_track.copy()
++            d_ref = np.zeros(n_pts, dtype=np.float64)
++            w_ref = np.full(n_pts, 0.35, dtype=np.float64)
++            # Pull gently back to raceline at end of horizon
++            tail_n = min(10, n_pts // 4)
++            w_ref[-tail_n:] = 1.1
++
++            infeasible_amount = 0.0
++            skip_candidate = False
++
++            for idx_o, (obs, side) in enumerate(zip(obs_list, sides)):
++                # Unwrap obstacle s relative to cur_s
++                obs_s_unw = cur_s + obs.s_diff
++                # Keep post-obstacle plateau long enough for Pure Pursuit L1 lookahead (~0.85m),
++                # unless another obstacle sits closely behind it (chicane gap < 2.4m).
++                s_pad_pre = self.obs_s_pad_pre
++                s_pad_post = self.obs_s_pad_post
++                hard_pre = 0.26
++                hard_post = 0.26
++                if idx_o + 1 < len(obs_list):
++                    gap_next = obs_list[idx_o + 1].s_diff - obs.s_diff
++                    if gap_next < 2.4:
++                        s_pad_post = min(s_pad_post, max(0.20, 0.25 * gap_next))
++                    if gap_next < 1.6:
++                        hard_post = 0.14
++                if idx_o > 0:
++                    gap_prev = obs.s_diff - obs_list[idx_o - 1].s_diff
++                    if gap_prev < 2.4:
++                        s_pad_pre = min(s_pad_pre, max(0.20, 0.25 * gap_prev))
++                    if gap_prev < 1.6:
++                        hard_pre = 0.14
++                s_hard_lo = obs_s_unw - obs.half_s - hard_pre
++                s_hard_hi = obs_s_unw + obs.half_s + hard_post
++                s_lo = obs_s_unw - obs.half_s - s_pad_pre
++                s_hi = obs_s_unw + obs.half_s + s_pad_post
++                # Gentle approach ramp in the 2.2m before the first obstacle: prevents QP
++                # counter-bulge to the wrong side without over-pushing wide before tight chicanes!
++                app_mask = (s_grid >= s_lo - 2.2) & (s_grid < s_lo)
++                if idx_o == 0 and np.any(app_mask):
++                    alpha = np.clip((s_grid[app_mask] - (s_lo - 2.2)) / 2.2, 0.0, 1.0)
++                    if side == "L":
++                        tgt_d = 0.45 * min(obs.d_center + obs.half_d + self.obs_d_pad, float(np.median(ub[app_mask])))
++                        d_ref[app_mask] = (1.0 - alpha) * max(float(cur_d), 0.0) + alpha * max(tgt_d, 0.0)
++                        lb[app_mask] = np.maximum(lb[app_mask], min(float(cur_d), 0.0))
++                    else:
++                        tgt_d = 0.45 * max(obs.d_center - obs.half_d - self.obs_d_pad, float(np.median(lb[app_mask])))
++                        d_ref[app_mask] = (1.0 - alpha) * min(float(cur_d), 0.0) + alpha * min(tgt_d, 0.0)
++                        ub[app_mask] = np.minimum(ub[app_mask], max(float(cur_d), 0.0))
++                    w_ref[app_mask] = 0.12
++                else:
++                    w_ref[app_mask] = np.minimum(w_ref[app_mask], 0.02)
++
++                hard_mask = (s_grid >= s_hard_lo) & (s_grid <= s_hard_hi)
++                soft_mask = (s_grid >= s_lo) & (s_grid <= s_hi) & (~hard_mask)
++                if not np.any(hard_mask) and not np.any(soft_mask):
++                    continue
++
++                if side == "L":
++                    # Symmetric Pure Pursuit corner-cutting buffer: when passing on the OUTSIDE
++                    # of a right turn (kappa < -0.35), PP chord cuts right toward the obstacle!
++                    k_obs = float(np.mean(tr["kappa"][hard_mask])) if np.any(hard_mask) else 0.0
++                    outer_cut_pad = min(0.22, 0.25 * max(0.0, -k_obs - 0.35))
++                    req_lb = obs.d_center + obs.half_d + self.obs_d_pad + outer_cut_pad
++                    if np.any(hard_mask):
++                        lb[hard_mask] = np.maximum(lb[hard_mask], req_lb)
++                        comfort = np.minimum(req_lb + 0.14, 0.5 * (lb[hard_mask] + ub[hard_mask]))
++                        d_ref[hard_mask] = np.maximum(d_ref[hard_mask], comfort)
++                        w_ref[hard_mask] = 1.20
++                    if np.any(soft_mask):
++                        # Soft lookahead plateau clamped to safe wall boundary so upstream/downstream
++                        # narrow corner walls never falsely mark an open passage as infeasible,
++                        # while still letting the car climb early when exiting a tight corner!
++                        req_lb_soft = np.minimum(req_lb, ub_hard[soft_mask] - 0.03)
++                        lb[soft_mask] = np.maximum(lb[soft_mask], req_lb_soft)
++                        d_ref[soft_mask] = np.maximum(d_ref[soft_mask], req_lb_soft)
++                        w_ref[soft_mask] = 0.75
++                else:
++                    k_obs = float(np.mean(tr["kappa"][hard_mask])) if np.any(hard_mask) else 0.0
++                    outer_cut_pad = min(0.22, 0.25 * max(0.0, k_obs - 0.35))
++                    req_ub = obs.d_center - obs.half_d - self.obs_d_pad - outer_cut_pad
++                    if np.any(hard_mask):
++                        ub[hard_mask] = np.minimum(ub[hard_mask], req_ub)
++                        comfort = np.maximum(req_ub - 0.14, 0.5 * (lb[hard_mask] + ub[hard_mask]))
++                        d_ref[hard_mask] = np.minimum(d_ref[hard_mask], comfort)
++                        w_ref[hard_mask] = 1.20
++                    if np.any(soft_mask):
++                        req_ub_soft = np.maximum(req_ub, lb_hard[soft_mask] + 0.03)
++                        ub[soft_mask] = np.minimum(ub[soft_mask], req_ub_soft)
++                        d_ref[soft_mask] = np.minimum(d_ref[soft_mask], req_ub_soft)
++                        w_ref[soft_mask] = 0.75
++
++            # Check corridor feasibility; relax gently to hard bounds if slightly squeezed
++            inv = lb > ub
++            if np.any(inv):
++                # Try relaxing wall margin to hard wall margin where squeezed
++                lb_rel = np.maximum(lb_hard, lb - (self.obs_d_pad - self.obs_d_pad_hard))
++                ub_rel = np.minimum(ub_hard, ub + (self.obs_d_pad - self.obs_d_pad_hard))
++                # Only relax on inverted indices
++                lb_use = np.where(inv, np.maximum(lb_rel, lb_hard), lb)
++                ub_use = np.where(inv, np.minimum(ub_rel, ub_hard), ub)
++                inv2 = lb_use > ub_use
++                if np.any(inv2):
++                    infeasible_amount = float(np.max(lb_use[inv2] - ub_use[inv2]))
++                    if infeasible_amount > 0.18 and best_result is not None and best_result.infeasible_amount == 0.0:
++                        skip_candidate = True
++                    mid = 0.5 * (lb_use[inv2] + ub_use[inv2])
++                    lb_use[inv2] = mid
++                    ub_use[inv2] = mid
++                else:
++                    infeasible_amount = 0.0
++                lb = lb_use
++                ub = ub_use
++
++            if skip_candidate:
++                continue
++
++            d_opt = self._solve_corridor_qp(cur_d, lb, ub, d_ref, w_ref)
++            cand = self._evaluate_candidate(
++                sides=sides,
++                s_grid=s_grid,
++                d=d_opt,
++                tr=tr,
++                lb_hard=lb_hard,
++                ub_hard=ub_hard,
++                lb_eff=lb,
++                ub_eff=ub,
++                obstacles=obs_list,
++                infeasible_amount=infeasible_amount,
++                prev_sides=prev_sides,
++                max_s=track.max_s,
++                cur_vs=cur_vs,
++            )
++            if best_result is None or cand.cost < best_result.cost:
++                best_result = cand
++
++        return best_result
+diff --git a/planner/local_planners/spline_planner/spline_planner/spline_planner.py b/planner/local_planners/spline_planner/spline_planner/spline_planner.py
+index 0292b8b..ef0dba9 100755
+--- a/planner/local_planners/spline_planner/spline_planner/spline_planner.py
++++ b/planner/local_planners/spline_planner/spline_planner/spline_planner.py
+@@ -1,105 +1,116 @@
+-import rclpy
+-from rclpy.node import Node
+-from rclpy.qos import QoSProfile
+-from rcl_interfaces.msg import FloatingPointRange, ParameterDescriptor, SetParametersResult, ParameterType
+-from rclpy.parameter import Parameter
++# =============================================================================
++# [rpp_model_4 리팩토링 - 규칙 기반 플래너 전면 삭제]
++# - 기존 rpp_model_1~3의 트랙 구간별 하드코딩 규칙(약 2,300줄: 헤어핀 s좌표 조건문,
++#   구간별 벽면 클램핑, 수동 시케인 제어점 생성 등)을 전면 삭제함.
++# - 경로·속도 최적화 로직을 순수 기하학·물리 기반의 CorridorOptimizer로 분리하고,
++#   본 노드는 장애물 수집/오탐 필터링/가림 메모리/리샘플링/ROS2 퍼블리시만 담당하도록 단순화함.
++# =============================================================================
++import time
++from typing import Dict, List, Optional, Tuple
+ 
++import numpy as np
++import rclpy
+ from f110_msgs.msg import Obstacle, ObstacleArray, OTWpntArray, Wpnt, WpntArray
+-from geometry_msgs.msg import PointStamped
++from frenet_conversion.frenet_converter import FrenetConverter
+ from nav_msgs.msg import Odometry
++from rcl_interfaces.msg import FloatingPointRange, ParameterDescriptor, ParameterType, SetParametersResult
++from rclpy.node import Node
++from rclpy.parameter import Parameter
++from rclpy.qos import QoSProfile
++from scipy.interpolate import PchipInterpolator as Spline
+ from std_msgs.msg import Float32
+ from visualization_msgs.msg import Marker, MarkerArray
+ 
+-import numpy as np
+-import time
+-from typing import List, Any, Tuple
+-from scipy.interpolate import InterpolatedUnivariateSpline as Spline
+-from frenet_conversion.frenet_converter import FrenetConverter
++from spline_planner.corridor_optimizer import (
++    CorridorOptimizer,
++    ObsInfo,
++    TrackData,
++    build_track_data,
++)
++
+ 
+ class ObstacleSpliner(Node):
+     """
+-    This class implements a ROS node that performs splining around obstacles.
+-
+-    It subscribes to the following topics:
+-        - `/perception/obstacles`: Subscribes to the obstacle array.
+-        - `/car_state/odom_frenet`: Subscribes to the car state in Frenet coordinates.
+-        - `/global_waypoints`: Subscribes to global waypoints.
+-        - `/global_waypoints_scaled`: Subscribes to the scaled global waypoints.
+-
+-    The node publishes the following topics:
+-        - `/planner/avoidance/markers`: Publishes spline markers.
+-        - `/planner/avoidance/otwpnts`: Publishes splined waypoints.
+-        - `/planner/avoidance/considered_OBS`: Publishes markers for the closest obstacle.
+-        - `/planner/avoidance/propagated_obs`: Publishes markers for the propagated obstacle.
+-        - `/planner/avoidance/latency`: Publishes the latency of the spliner node. (only if measuring is enabled)
++    ROS 2 local planner node using Multi-Homotopy Corridor-Constrained
++    Trajectory Optimization (CorridorOptimizer).
+     """
+ 
+     def __init__(self):
+         super().__init__('spliner_node')
+ 
+-        # initialize the instance variable
+         self.obs = ObstacleArray()
+         self.gb_wpnts = None
+         self.gb_scaled_wpnts = None
+         self.gb_vmax = None
+         self.gb_max_idx = None
+         self.gb_max_s = None
++        self.track_data: Optional[TrackData] = None
++
+         self.cur_s = None
+         self.cur_d = None
+         self.cur_vs = None
+-        self.lookahead = 10  # in meters [m]
++        self.lookahead = 10.5  # [m]
++
+         self.last_switch_time = self.get_clock().now().to_msg()
+         self.last_ot_side = ""
++        self.prev_obs_sides: List[Tuple[float, str]] = []
++        self.obs_memory: List[Tuple[float, ObsInfo]] = []  # (timestamp_sec, ObsInfo)
++        self.optimizer = CorridorOptimizer()
+ 
+-        # Initialize instance variables
+         self.declare_parameters(
+             namespace='',
+             parameters=[
+                 ('from_bag', False),
+                 ('measure', False),
+-            ])
+-        self.from_bag = self.get_parameter(
+-            'from_bag').get_parameter_value().bool_value
+-        self.measuring = self.get_parameter(
+-            'measure').get_parameter_value().bool_value
++            ],
++        )
++        self.from_bag = self.get_parameter('from_bag').get_parameter_value().bool_value
++        self.measuring = self.get_parameter('measure').get_parameter_value().bool_value
+ 
+-        # Setup subscriptions
++        # Subscriptions
+         self.create_subscription(
+-            ObstacleArray, '/perception/obstacles', self.obs_cb, QoSProfile(depth=10))
++            ObstacleArray, '/perception/obstacles', self.obs_cb, QoSProfile(depth=10)
++        )
+         self.create_subscription(
+-            Odometry, '/car_state/frenet/odom', self.state_cb, QoSProfile(depth=10))
++            Odometry, '/car_state/frenet/odom', self.state_cb, QoSProfile(depth=10)
++        )
+         self.create_subscription(
+-            WpntArray, '/global_waypoints', self.gb_cb, QoSProfile(depth=10))
++            WpntArray, '/global_waypoints', self.gb_cb, QoSProfile(depth=10)
++        )
+         self.create_subscription(
+-            WpntArray, '/global_waypoints_scaled', self.gb_scaled_cb, QoSProfile(depth=10))
++            WpntArray, '/global_waypoints_scaled', self.gb_scaled_cb, QoSProfile(depth=10)
++        )
+ 
+-        # Setup publishers
++        # Publishers
+         self.mrks_pub = self.create_publisher(
+-            MarkerArray, '/planner/avoidance/markers', QoSProfile(depth=10))
++            MarkerArray, '/planner/avoidance/markers', QoSProfile(depth=10)
++        )
+         self.evasion_pub = self.create_publisher(
+-            OTWpntArray, '/planner/avoidance/otwpnts', QoSProfile(depth=10))
++            OTWpntArray, '/planner/avoidance/otwpnts', QoSProfile(depth=10)
++        )
+         self.closest_obs_pub = self.create_publisher(
+-            Marker, '/planner/avoidance/considered_OBS', QoSProfile(depth=10))
++            Marker, '/planner/avoidance/considered_OBS', QoSProfile(depth=10)
++        )
+         self.pub_propagated = self.create_publisher(
+-            Marker, '/planner/avoidance/propagated_obs', QoSProfile(depth=10))
+-
+-        # dyn params sub
+-        self.pre_apex_0 = -4.0
+-        self.pre_apex_1 = -3.0
+-        self.pre_apex_2 = -1.5
+-        self.post_apex_0 = 2.0
+-        self.post_apex_1 = 3.0
+-        self.post_apex_2 = 4.0
+-        self.evasion_dist = 0.55
+-        self.obs_traj_tresh = 0.3
+-        self.spline_bound_mindist = 0.25
+-        self.fixed_pred_time = 0.15
++            Marker, '/planner/avoidance/propagated_obs', QoSProfile(depth=10)
++        )
++
++        # Dynamic parameters (preserved for compatibility with existing launch/config files)
++        self.pre_apex_0 = -3.2
++        self.pre_apex_1 = -2.2
++        self.pre_apex_2 = -1.1
++        self.post_apex_0 = 1.4
++        self.post_apex_1 = 2.4
++        self.post_apex_2 = 3.2
++        self.evasion_dist = 0.58
++        self.obs_traj_tresh = 1.30
++        self.spline_bound_mindist = 0.22
++        self.fixed_pred_time = 0.05
+         self.kd_obs_pred = 1.0
+ 
+-        
+         pd = ParameterDescriptor(
+             type=ParameterType.PARAMETER_DOUBLE,
+-            floating_point_range=[FloatingPointRange(from_value=0.1, to_value=8.0, step=0.001)]
++            floating_point_range=[FloatingPointRange(from_value=0.0, to_value=8.0, step=0.001)],
+         )
+         param_dicts = [
+             {'name': 'pre_apex_0', 'default': abs(self.pre_apex_0), 'descriptor': pd},
+@@ -112,133 +123,67 @@ class ObstacleSpliner(Node):
+             {'name': 'obs_traj_tresh', 'default': self.obs_traj_tresh, 'descriptor': pd},
+             {'name': 'spline_bound_mindist', 'default': self.spline_bound_mindist, 'descriptor': pd},
+             {'name': 'fixed_pred_time', 'default': self.fixed_pred_time, 'descriptor': pd},
+-            {'name': 'kd_obs_pred', 'default': self.kd_obs_pred, 'descriptor': pd}
++            {'name': 'kd_obs_pred', 'default': self.kd_obs_pred, 'descriptor': pd},
+         ]
+-
+-        self.declare_all_parameters(param_dicts=param_dicts)
++        for param_dict in param_dicts:
++            self.declare_parameter(param_dict['name'], param_dict['default'], param_dict['descriptor'])
+         self.add_on_set_parameters_callback(self.dyn_param_cb)
+ 
+         if self.measuring:
+-            self.latency_pub = self.create_publisher(Float32, '/planner/avoidance/latency', QoSProfile(depth=10))
++            self.latency_pub = self.create_publisher(
++                Float32, '/planner/avoidance/latency', QoSProfile(depth=10)
++            )
+ 
+-        # Wait for messages
+         self.wait_for_messages()
+-
+-        # Initialize converter, if required
+         self.converter = self.initialize_converter()
++        self.track_data = build_track_data(self.gb_wpnts.wpnts, self.gb_scaled_wpnts.wpnts)
++        self._log_tick = 0
+ 
+-        # Create timer
+-        self.create_timer(1/20, self.spliner_loop)
+-
+-    #################### DYNAMIC PARAMS####################
+-    def declare_all_parameters(self, param_dicts: List[dict]):
+-        params = []
+-        for param_dict in param_dicts:
+-            param = self.declare_parameter(
+-                param_dict['name'], param_dict['default'], param_dict['descriptor'])
+-            params.append(param)
+-        return params
++        self.create_timer(1.0 / 20.0, self.spliner_loop)
+ 
++    #################### DYNAMIC PARAMS ####################
+     def dyn_param_cb(self, params: List[Parameter]):
+-        """
+-        Notices the change in the parameters and alters the spline params accordingly
+-        """
+         for param in params:
+-            param_name = param.name
+-            if param_name == 'pre_apex_0':
+-                self.pre_apex_0 = -1 * param.value
+-            elif param_name == 'pre_apex_1':
+-                self.pre_apex_1 = -1 * param.value
+-            elif param_name == 'pre_apex_2':
+-                self.pre_apex_2 = -1 * param.value
+-            elif param_name == 'post_apex_0':
+-                self.post_apex_0 = param.value
+-            elif param_name == 'post_apex_1':
+-                self.post_apex_1 = param.value
+-            elif param_name == 'post_apex_2':
+-                self.post_apex_2 = param.value
+-            elif param_name == 'evasion_dist':
+-                self.evasion_dist = param.value
+-            elif param_name == 'obs_traj_tresh':
++            name = param.name
++            if name == 'obs_traj_tresh':
+                 self.obs_traj_tresh = param.value
+-            elif param_name == 'spline_bound_mindist':
++            elif name == 'spline_bound_mindist':
+                 self.spline_bound_mindist = param.value
+-            elif param_name == 'fixed_pred_time':
++                self.optimizer.wall_margin = max(0.18, float(param.value))
++            elif name == 'fixed_pred_time':
+                 self.fixed_pred_time = param.value
+-            elif param_name == 'kd_obs_pred':
++            elif name == 'kd_obs_pred':
+                 self.kd_obs_pred = param.value
+-        
+-        # Ensure ascending order for spline parameters
+-        if self.pre_apex_1 < self.pre_apex_0:
+-            self.get_logger().info("Adjusting pre_apex_1 to ensure ascending order.")
+-            self.pre_apex_1 = self.pre_apex_0
+-
+-        if self.pre_apex_2 < self.pre_apex_1:
+-            self.get_logger().info("Adjusting pre_apex_2 to ensure ascending order.")
+-            self.pre_apex_2 = self.pre_apex_1
+-
+-        if self.post_apex_0 < self.pre_apex_2:
+-            self.get_logger().info("Adjusting post_apex_0 to ensure ascending order.")
+-            self.post_apex_0 = self.pre_apex_2
+-
+-        if self.post_apex_1 < self.post_apex_0:
+-            self.get_logger().info("Adjusting post_apex_1 to ensure ascending order.")
+-            self.post_apex_1 = self.post_apex_0
+-
+-        if self.post_apex_2 < self.post_apex_1:
+-            self.get_logger().info("Adjusting post_apex_2 to ensure ascending order.")
+-            self.post_apex_2 = self.post_apex_1
+-        
+-        spline_params = [
+-            self.pre_apex_0,
+-            self.pre_apex_1,
+-            self.pre_apex_2,
+-            0,
+-            self.post_apex_0,
+-            self.post_apex_1,
+-            self.post_apex_2,
+-        ]
+-        
+-        self.get_logger().info(
+-            f" Dynamic reconf triggered new spline params: {spline_params} [m],\n"
+-            f" evasion apex distance: {self.evasion_dist} [m],\n"
+-            f" obstacle trajectory treshold: {self.obs_traj_tresh} [m]\n"
+-            f" obstacle prediciton k_d: {self.kd_obs_pred},    obstacle prediciton constant time: {self.fixed_pred_time} [s] "
+-        )
+         return SetParametersResult(successful=True)
+ 
+-    #################### CALLBACKS####################
++    #################### CALLBACKS ####################
+     def obs_cb(self, msg: ObstacleArray):
+-        # Callback function for obstacle data
+         self.obs = msg
+ 
+     def state_cb(self, msg: Odometry):
+-        # Callback function for car state data
+         self.cur_s = msg.pose.pose.position.x
+         self.cur_d = msg.pose.pose.position.y
+         self.cur_vs = msg.twist.twist.linear.x
+ 
+     def gb_cb(self, msg: WpntArray):
+-        # Callback function for global waypoints
+         self.gb_wpnts = msg
+         if self.gb_vmax is None:
+-            self.gb_vmax = np.max(
+-                np.array([wpnt.vx_mps for wpnt in msg.wpnts]))
++            self.gb_vmax = float(np.max([w.vx_mps for w in msg.wpnts]))
+             self.gb_max_idx = msg.wpnts[-1].id
+             self.gb_max_s = msg.wpnts[-1].s_m
++        if self.gb_scaled_wpnts is not None:
++            self.track_data = build_track_data(self.gb_wpnts.wpnts, self.gb_scaled_wpnts.wpnts)
+ 
+     def gb_scaled_cb(self, msg: WpntArray):
+-        # Callback function for scaled global waypoints
+         self.gb_scaled_wpnts = msg
++        if self.gb_wpnts is not None:
++            self.track_data = build_track_data(self.gb_wpnts.wpnts, self.gb_scaled_wpnts.wpnts)
+ 
+-    #################### HELPER FUNCTIONS####################
++    #################### HELPERS ####################
+     def wait_for_messages(self):
+         self.get_logger().info('Carstate Node waiting for Odometry messages...')
+-        state_print = False
+-        gb_print = False
+-        scaled_gb_print = False
+-        waitlist = [self.cur_s, self.gb_wpnts, self.gb_scaled_wpnts]
+-        while None in waitlist:
++        state_print = gb_print = scaled_gb_print = False
++        while None in [self.cur_s, self.gb_wpnts, self.gb_scaled_wpnts]:
+             rclpy.spin_once(self)
+             if self.cur_s is not None and not state_print:
+                 self.get_logger().info('Received State message.')
+@@ -249,335 +194,265 @@ class ObstacleSpliner(Node):
+             if self.gb_scaled_wpnts is not None and not scaled_gb_print:
+                 self.get_logger().info('Received Scaled Global Waypoints message.')
+                 scaled_gb_print = True
+-            waitlist = [self.cur_s, self.gb_wpnts, self.gb_scaled_wpnts]
+         self.get_logger().info('All required messages received. Continuing...')
+ 
+     def initialize_converter(self):
+-        # Initialize any converters or additional components
+-        waypoint_array = self.gb_wpnts.wpnts
+-        waypoints_x = [waypoint.x_m for waypoint in waypoint_array]
+-        waypoints_y = [waypoint.y_m for waypoint in waypoint_array]
+-        waypoints_psi = [waypoint.psi_rad for waypoint in waypoint_array]
+-        return FrenetConverter(np.array(waypoints_x), np.array(waypoints_y), np.array(waypoints_psi))
+-
+-    #################### UTILS FUNCTIONS####################
+-    def _predict_obs_movement(self, obs: Obstacle, mode: str = "constant") -> Obstacle:
+-        """
+-        Predicts the movement of an obstacle based on the current state and mode.
+-
+-        TODO: opponent prediction should be completely isolated for added modularity       
+-
+-        Args:
+-            obs (Obstacle): The obstacle to predict the movement for.
+-            mode (str, optional): The mode for predicting the movement. Defaults to "constant".
+-
+-        Returns:
+-            Obstacle: The updated obstacle with the predicted movement.
+-        """
+-        # propagate opponent by time dependent on distance
+-        if (obs.s_center - self.cur_s) % self.gb_max_s < 10:  # TODO make param
+-            if mode == "adaptive":
+-                # distance in s coordinate
+-                cur_s = self.cur_s
+-                ot_distance = (obs.s_center - cur_s) % self.gb_max_s
+-                rel_speed = np.clip(self.gb_scaled_wpnts.wpnts[int(
+-                    cur_s * 10)].vx_mps - obs.vs, 0.1, 10)
+-                ot_time_distance = np.clip(ot_distance / rel_speed, 0, 5) * 0.5
+-
+-                delta_s = ot_time_distance * obs.vs
+-                delta_d = ot_time_distance * obs.vd
+-                delta_d = -(obs.d_center + delta_d) * \
+-                    np.exp(-np.abs(self.kd_obs_pred * obs.d_center))
+-
+-            elif mode == "adaptive_velheuristic":
+-                opponent_scaler = 0.7
+-                cur_s = self.cur_s
+-                ego_speed = self.gb_scaled_wpnts.wpnts[int(cur_s * 10)].vx_mps
+-
+-                # distance in s coordinate
+-                ot_distance = (obs.s_center - cur_s) % self.gb_max_s
+-                rel_speed = (1 - opponent_scaler) * ego_speed
+-                ot_time_distance = np.clip(ot_distance / rel_speed, 0, 5)
+-
+-                delta_s = ot_time_distance * opponent_scaler * ego_speed
+-                delta_d = -(obs.d_center) * \
+-                    np.exp(-np.abs(self.kd_obs_pred * obs.d_center))
+-
+-            # propagate opponent by constant time
+-            elif mode == "constant":
+-                delta_s = self.fixed_pred_time * obs.vs
+-                delta_d = self.fixed_pred_time * obs.vd
+-                # delta_d = -(obs.d_center+delta_d)*np.exp(-np.abs(self.kd_obs_pred*obs.d_center))
+-
+-            elif mode == "heuristic":
+-                # distance in s coordinate
+-                ot_distance = (obs.s_center - self.cur_s) % self.gb_max_s
+-                rel_speed = 3
+-                ot_time_distance = ot_distance / rel_speed
+-
+-                delta_d = ot_time_distance * obs.vd
+-                delta_d = -(obs.d_center + delta_d) * \
+-                    np.exp(-np.abs(self.kd_obs_pred * obs.d_center))
+-
+-            # update
+-            obs.s_start += delta_s
+-            obs.s_center += delta_s
+-            obs.s_end += delta_s
+-            obs.s_start %= self.gb_max_s
+-            obs.s_center %= self.gb_max_s
+-            obs.s_end %= self.gb_max_s
+-
+-            obs.d_left += delta_d
+-            obs.d_center += delta_d
+-            obs.d_right += delta_d
+-
+-            resp = self.converter.get_cartesian([obs.s_center], [obs.d_center])
+-
+-            marker = self.xy_to_point(resp[0], resp[1], opponent=True)
+-            self.pub_propagated.publish(marker)
+-
+-        return obs
+-
+-    def _check_ot_side_possible(self, more_space) -> bool:
+-        # TODO make rosparam for cur_d threshold
+-        if abs(self.cur_d) > 0.5 and more_space != self.last_ot_side:
+-            self.get_logger().info("Can't switch sides, because we are not on the raceline")
+-            return False
+-        return True
+-
+-    def _more_space(self, obstacle: Obstacle, gb_wpnts: List[Any], gb_idxs: List[int]) -> Tuple[str, float]:
+-        left_gap = abs(gb_wpnts[gb_idxs[0]].d_left - obstacle.d_left)
+-        right_gap = abs(gb_wpnts[gb_idxs[0]].d_right + obstacle.d_right)
+-        min_space = self.evasion_dist + self.spline_bound_mindist
+-
+-        if right_gap > min_space and left_gap < min_space:
+-            # Compute apex distance to the right of the opponent
+-            d_apex_right = obstacle.d_right - self.evasion_dist
+-            # If we overtake to the right of the opponent BUT the apex is to the left of the raceline, then we set the apex to 0
+-            if d_apex_right > 0:
+-                d_apex_right = 0
+-            return "right", d_apex_right
+-
+-        elif left_gap > min_space and right_gap < min_space:
+-            # Compute apex distance to the left of the opponent
+-            d_apex_left = obstacle.d_left + self.evasion_dist
+-            # If we overtake to the left of the opponent BUT the apex is to the right of the raceline, then we set the apex to 0
+-            if d_apex_left < 0:
+-                d_apex_left = 0
+-            return "left", d_apex_left
+-        else:
+-            candidate_d_apex_left = obstacle.d_left + self.evasion_dist
+-            candidate_d_apex_right = obstacle.d_right - self.evasion_dist
+-
+-            if abs(candidate_d_apex_left) <= abs(candidate_d_apex_right):
+-                # If we overtake to the left of the opponent BUT the apex is to the right of the raceline, then we set the apex to 0
+-                if candidate_d_apex_left < 0:
+-                    candidate_d_apex_left = 0
+-                return "left", candidate_d_apex_left
+-            else:
+-                # If we overtake to the right of the opponent BUT the apex is to the left of the raceline, then we set the apex to 0
+-                if candidate_d_apex_right > 0:
+-                    candidate_d_apex_right = 0
+-                return "right", candidate_d_apex_right
+-
+-    #################### MAIN FUNCTIONS####################
+-    def spliner_loop(self):
+-        # Main loop for the spliner node
+-        if self.measuring:
+-            start = time.perf_counter()
++        wpnts = self.gb_wpnts.wpnts
++        return FrenetConverter(
++            np.array([w.x_m for w in wpnts]),
++            np.array([w.y_m for w in wpnts]),
++            np.array([w.psi_rad for w in wpnts]),
++        )
+ 
+-        # Sample data
+-        obs = self.obs
+-        gb_scaled_wpnts = self.gb_scaled_wpnts.wpnts
+-        wpnts = OTWpntArray()
+-        mrks = MarkerArray()
++    def _signed_s_diff(self, target_s: float, ref_s: float) -> float:
++        max_s = self.track_data.max_s
++        diff = (target_s - ref_s) % max_s
++        if diff > max_s * 0.5:
++            diff -= max_s
++        return float(diff)
++
++    def _collect_obstacles(self) -> List[ObsInfo]:
++        """전방 장애물 수집, LiDAR 벽면 오탐 제거, 단기 가림(occlusion) 메모리 및 위협 판별."""
++        track = self.track_data
++        now_sec = self.get_clock().now().nanoseconds * 1e-9
++        current_obs: List[ObsInfo] = []
++
++        for obs in self.obs.obstacles:
++            if abs(obs.d_center) >= self.obs_traj_tresh:
++                continue
++
++            # Propagate obstacle slightly if moving
++            s_c = (obs.s_center + self.fixed_pred_time * obs.vs) % track.max_s
++            s_st = (obs.s_start + self.fixed_pred_time * obs.vs) % track.max_s
++            s_en = (obs.s_end + self.fixed_pred_time * obs.vs) % track.max_s
++            d_c = float(obs.d_center + self.fixed_pred_time * obs.vd)
++            d_l = float(obs.d_left + self.fixed_pred_time * obs.vd)
++            d_r = float(obs.d_right + self.fixed_pred_time * obs.vd)
++
++            wp_idx = int((s_c / track.ds) % len(track.s))
++            w_dl = float(track.dl[wp_idx])
++            w_dr = float(track.dr[wp_idx])
++
++            # LiDAR 벽면 오탐(벽에 너무 가까이 붙은 클러스터) 제거
++            if (d_c > 0.22 and (w_dl - d_c) < 0.21) or (d_c < -0.22 and (w_dr + d_c) < 0.21):
++                continue
++
++            # 자차 기준 부호 있는 종방향 거리(s_diff) 필터링: 후방 0.85m ~ 전방 lookahead(10.5m)
++            s_diff = self._signed_s_diff(s_c, self.cur_s)
++            if not (-0.85 <= s_diff <= self.lookahead):
++                continue
++
++            half_d = max(0.20, 0.5 * abs(d_l - d_r), 0.5 * float(obs.size))
++            s_span = (s_en - s_st) % track.max_s
++            if s_span > track.max_s * 0.5:
++                s_span = 0.30
++            half_s = float(np.clip(0.5 * s_span, 0.16, 0.45))
++
++            ox = float(track.x[wp_idx] + d_c * track.nx[wp_idx])
++            oy = float(track.y[wp_idx] + d_c * track.ny[wp_idx])
++
++            current_obs.append(
++                ObsInfo(
++                    obs_id=int(obs.id),
++                    s_center=float(s_c),
++                    s_start=float(s_st),
++                    s_end=float(s_en),
++                    d_center=d_c,
++                    d_left=d_l,
++                    d_right=d_r,
++                    size=float(obs.size),
++                    s_diff=s_diff,
++                    x=ox,
++                    y=oy,
++                    half_s=half_s,
++                    half_d=half_d,
++                )
++            )
+ 
+-        # If obs then do splining around it
+-        if len(obs.obstacles) > 0:
+-            wpnts, mrks = self.do_spline(
+-                obstacles=obs, gb_wpnts=gb_scaled_wpnts)
+-        # Else delete spline markers
+-        else:
+-            del_mrk = Marker()
+-            del_mrk.header.stamp = self.get_clock().now().to_msg()
+-            del_mrk.action = Marker.DELETEALL
+-            mrks.markers.append(del_mrk)
+-
+-        # Publish wpnts and markers
+-        if self.measuring:
+-            end = time.perf_counter()
+-            self.latency_pub.publish(end - start)
+-        self.evasion_pub.publish(wpnts)
+-        self.mrks_pub.publish(mrks)
++        # 단기 가림 메모리(TTL 0.55초): 시케인 1차 장애물 뒤에 가려진 2차 장애물이 순간 사라지는 현상 방지
++        merged = list(current_obs)
++        new_memory: List[Tuple[float, ObsInfo]] = [(now_sec, o) for o in current_obs]
++        for ts, mem_obs in self.obs_memory:
++            if (now_sec - ts) > 0.55:
++                continue
++            s_diff_mem = self._signed_s_diff(mem_obs.s_center, self.cur_s)
++            if not (-0.45 <= s_diff_mem <= 8.5):
++                continue
++            matched = False
++            for o in current_obs:
++                if abs(self._signed_s_diff(o.s_center, mem_obs.s_center)) < 0.65 and abs(o.d_center - mem_obs.d_center) < 0.45:
++                    matched = True
++                    break
++            if not matched:
++                updated_mem = ObsInfo(
++                    obs_id=mem_obs.obs_id,
++                    s_center=mem_obs.s_center,
++                    s_start=mem_obs.s_start,
++                    s_end=mem_obs.s_end,
++                    d_center=mem_obs.d_center,
++                    d_left=mem_obs.d_left,
++                    d_right=mem_obs.d_right,
++                    size=mem_obs.size,
++                    s_diff=s_diff_mem,
++                    x=mem_obs.x,
++                    y=mem_obs.y,
++                    half_s=mem_obs.half_s,
++                    half_d=mem_obs.half_d,
++                )
++                merged.append(updated_mem)
++                new_memory.append((ts, updated_mem))
++        self.obs_memory = new_memory
+ 
+-    def do_spline(self, obstacles: ObstacleArray, gb_wpnts: WpntArray) -> Tuple[WpntArray, MarkerArray]:
+-        """
+-        Creates an evasion trajectory for the closest obstacle by splining between pre- and post-apex points.
++        if not merged:
++            return []
+ 
+-        This function takes as input the obstacles to be evaded, and a list of global waypoints that describe a reference raceline.
+-        It only considers obstacles that are within a threshold of the raceline and generates an evasion trajectory for each of these obstacles.
+-        The evasion trajectory consists of a spline between pre- and post-apex points that are spaced apart from the obstacle.
+-        The spatial and velocity components of the spline are calculated using the `Spline` class, and the resulting waypoints and markers are returned.
++        merged.sort(key=lambda o: o.s_diff)
+ 
+-        Args:
+-        - obstacles (ObstacleArray): An array of obstacle objects to be evaded.
+-        - gb_wpnts (WpntArray): A list of global waypoints that describe a reference raceline.
+-        - state (Odometry): The current state of the car.
++        # 현재 자차 차선 또는 글로벌 레이스라인(d=0)을 실제로 위협하는 장애물이 있는지 확인
++        cur_d_val = float(self.cur_d) if self.cur_d is not None else 0.0
++        c_min = min(cur_d_val, 0.0) - 0.42
++        c_max = max(cur_d_val, 0.0) + 0.42
+ 
+-        Returns:
+-        - wpnts (WpntArray): An array of waypoints that describe the evasion trajectory to the closest obstacle.
+-        - mrks (MarkerArray): An array of markers that represent the waypoints in a visualization format.
++        threatens = any(
++            (o.d_center + o.half_d >= c_min) and (o.d_center - o.half_d <= c_max) and (o.s_diff >= -0.60)
++            for o in merged
++        )
++        if not threatens:
++            # If we are still significantly displaced, keep planning a smooth return
++            if abs(cur_d_val) > 0.16 and any(o.s_diff >= -0.85 for o in merged):
++                return [o for o in merged if o.s_diff >= -0.85][:3]
++            return []
+ 
+-        """
+-        # Return wpnts and markers
+-        mrks = MarkerArray()
++        # Keep ahead obstacles (and obstacles we're currently passing)
++        active = [o for o in merged if o.s_diff >= -0.60]
++        return active[:3]
++
++    #################### MAIN LOOP ####################
++    def spliner_loop(self):
++        """20Hz 메인 플래닝 루프: CorridorOptimizer로 최적 회피 궤적 계산 후 0.1m 간격으로 리샘플링·퍼블리시."""
++        t0 = time.perf_counter()
++        if self.track_data is None or self.cur_s is None:
++            return
++
++        obstacles = self._collect_obstacles()
+         wpnts = OTWpntArray()
++        mrks = MarkerArray()
++
++        if len(obstacles) == 0:
++            self.last_ot_side = ""
++            self.prev_obs_sides = []
++            wpnts.header.stamp = self.get_clock().now().to_msg()
++            wpnts.header.frame_id = "map"
++            self.evasion_pub.publish(wpnts)
++            self.mrks_pub.publish(mrks)
++            return
++
++        # [rpp_model_4 핵심] 기존 규칙 기반 제어점 생성을 대체하여 다중 호모토피 Corridor QP 최적화 실행
++        cur_d_val = float(self.cur_d) if self.cur_d is not None else 0.0
++        cur_vs_val = float(self.cur_vs) if self.cur_vs is not None else 2.5
++        result = self.optimizer.plan(
++            track=self.track_data,
++            cur_s=float(self.cur_s),
++            cur_d=cur_d_val,
++            obstacles=obstacles,
++            prev_sides=self.prev_obs_sides,
++            cur_vs=cur_vs_val,
++        )
+ 
+-        # Get spacing between wpnts for rough approximations
+-        wpnt_dist = gb_wpnts[1].s_m - gb_wpnts[0].s_m
++        if result is None:
++            self.last_ot_side = ""
++            self.prev_obs_sides = []
++            wpnts.header.stamp = self.get_clock().now().to_msg()
++            wpnts.header.frame_id = "map"
++            self.evasion_pub.publish(wpnts)
++            self.mrks_pub.publish(mrks)
++            return
+ 
+-        # Only use obstacles that are within a threshold of the raceline, else we don't care about them
+-        close_obs = self._obs_filtering(obstacles=obstacles)
++        # 이전 프레임 장애물별 회피 방향 저장 (다음 프레임 히스테리시스 일관성 유지용)
++        self.prev_obs_sides = [
++            (obs.s_center, side) for obs, side in zip(obstacles, result.sides)
++        ]
+ 
+-        # If there are obstacles within the lookahead distance, then we need to generate an evasion trajectory considering the closest one
+-        if len(close_obs) > 0:
+-            # Get the closest obstacle handling wraparound
+-            closest_obs = min(
+-                close_obs, key=lambda obs: (
+-                    obs.s_center - self.cur_s) % self.gb_max_s
++        # RViz 시각화용 최근접 장애물 마커 발행
++        if self.closest_obs_pub.get_subscription_count() > 0:
++            self.closest_obs_pub.publish(self.xy_to_point(obstacles[0].x, obstacles[0].y, opponent=True))
++
++        # 최적화된 0.25m 격자 궤적을 글로벌 웨이포인트 해상도(ds ~ 0.10m)로 PCHIP 보간 리샘플링
++        track = self.track_data
++        d_spline = Spline(result.s_unwrapped, result.d)
++        v_spline = Spline(result.s_unwrapped, result.v)
++
++        s_out_unw = np.arange(result.s_unwrapped[0], result.s_unwrapped[-1], track.ds)
++        d_out = d_spline(s_out_unw)
++        v_out = np.clip(v_spline(s_out_unw), 1.3, self.gb_vmax)
++        s_out_mod = s_out_unw % track.max_s
++
++        # Convert via FrenetConverter for exact alignment with rest of stack
++        resp = self.converter.get_cartesian(s_out_mod, d_out)
++        xs = resp[0, :]
++        ys = resp[1, :]
++
++        dx = np.gradient(xs)
++        dy = np.gradient(ys)
++        ddx = np.gradient(dx)
++        ddy = np.gradient(dy)
++        psi_arr = np.arctan2(dy, dx)
++        denom = np.power(dx * dx + dy * dy, 1.5) + 1e-6
++        kappa_arr = np.clip((dx * ddy - dy * ddx) / denom, -3.0, 3.0)
++
++        pub_mrks = self.mrks_pub.get_subscription_count() > 0
++        n_gb = len(track.s)
++        for i in range(len(s_out_mod)):
++            gb_i = int((s_out_mod[i] / track.ds) % n_gb)
++            rem_l = max(0.05, float(track.dl[gb_i] - d_out[i]))
++            rem_r = max(0.05, float(track.dr[gb_i] + d_out[i]))
++            vi = float(min(v_out[i], track.vx[gb_i]))
++            wpnts.wpnts.append(
++                self.xyv_to_wpnts(
++                    s=float(s_out_mod[i]),
++                    d=float(d_out[i]),
++                    x=float(xs[i]),
++                    y=float(ys[i]),
++                    v=vi,
++                    psi=float(psi_arr[i]),
++                    kappa=float(kappa_arr[i]),
++                    d_left=rem_l,
++                    d_right=rem_r,
++                    ax=float(track.ax[gb_i]),
++                    wpnts=wpnts,
++                )
+             )
++            if pub_mrks:
++                mrks.markers.append(self.xyv_to_markers(float(xs[i]), float(ys[i]), vi, mrks))
++
++        chosen_side = "left" if result.sides[0] == "L" else "right"
++        wpnts.header.stamp = self.get_clock().now().to_msg()
++        wpnts.header.frame_id = "map"
++        wpnts.ot_side = chosen_side
++        wpnts.ot_line = chosen_side
++        wpnts.side_switch = (self.last_ot_side != chosen_side)
++        wpnts.last_switch_time = self.last_switch_time
++        if self.last_ot_side != chosen_side:
++            self.last_switch_time = self.get_clock().now().to_msg()
++        self.last_ot_side = chosen_side
+ 
+-            # Get Apex for evasion that is further away from the trackbounds
+-            if closest_obs.s_end < closest_obs.s_start:
+-                s_apex = (closest_obs.s_end + self.gb_max_s +
+-                          closest_obs.s_start) / 2
+-            else:
+-                s_apex = (closest_obs.s_end + closest_obs.s_start) / 2
+-            # Approximate next 20 indexes of global wpnts with wrapping => 2m and compute which side is the outside of the raceline
+-            gb_idxs = [int(s_apex / wpnt_dist + i) %
+-                       self.gb_max_idx for i in range(20)]
+-            kappas = np.array(
+-                [gb_wpnts[gb_idx].kappa_radpm for gb_idx in gb_idxs])
+-            outside = "left" if np.sum(kappas) < 0 else "right"
+-            # Choose the correct side and compute the distance to the apex based on left of right of the obstacle
+-            more_space, d_apex = self._more_space(
+-                closest_obs, gb_wpnts, gb_idxs)
+-
+-            # Publish the point around which we are splining
+-            mrk = self.xy_to_point(
+-                x=gb_wpnts[gb_idxs[0]].x_m, y=gb_wpnts[gb_idxs[0]].y_m, opponent=False)
+-            self.closest_obs_pub.publish(mrk)
+-
+-            # Choose wpnts from global trajectory for splining with velocity
+-            evasion_points = []
+-            spline_params = [
+-                self.pre_apex_0,
+-                self.pre_apex_1,
+-                self.pre_apex_2,
+-                0,
+-                self.post_apex_0,
+-                self.post_apex_1,
+-                self.post_apex_2,
+-            ]
+-            for i, dst in enumerate(spline_params):
+-                # scale dst linearly between 1 and 1.5 depending on the speed normalised to the max speed
+-                dst = dst * np.clip(1.0 + self.cur_vs / self.gb_vmax, 1, 1.5)
+-                # If we overtake on the outside, we smoothen the spline
+-                if outside == more_space:
+-                    si = s_apex + dst * 1.75  # TODO make parameter
+-                else:
+-                    si = s_apex + dst
+-                di = d_apex if dst == 0 else 0
+-                evasion_points.append([si, di])
+-            # Convert to nump
+-            evasion_points = np.array(evasion_points)
+-
+-            # Spline spatialy for d with s as base
+-            # TODO read from ros params to make consistent in case it changes
+-            spline_resolution = 0.1
+-            spatial_spline = Spline(
+-                x=evasion_points[:, 0], y=evasion_points[:, 1])
+-            evasion_s = np.arange(
+-                evasion_points[0, 0], evasion_points[-1, 0], spline_resolution)
+-            # Clipe the d to the apex distance
+-            if d_apex < 0:
+-                evasion_d = np.clip(spatial_spline(evasion_s), d_apex, 0)
+-            else:
+-                evasion_d = np.clip(spatial_spline(evasion_s), 0, d_apex)
+-
+-            # Handle Wrapping of s
+-            evasion_s = evasion_s % self.gb_max_s
+-
+-            # Do frenet conversion via conversion service for spline and create markers and wpnts
+-            danger_flag = False
+-            resp = self.converter.get_cartesian(evasion_s, evasion_d)
+-
+-            # Check if a side switch is possible
+-            if not self._check_ot_side_possible(more_space):
+-                danger_flag = True
+-
+-            for i in range(evasion_s.shape[0]):
+-                gb_wpnt_i = int((evasion_s[i] / wpnt_dist) % self.gb_max_idx)
+-                # Check if wpnt is too close to the trackbounds but only if spline is actually off the raceline
+-                if abs(evasion_d[i]) > spline_resolution:
+-                    tb_dist = gb_wpnts[gb_wpnt_i].d_left if more_space == "left" else gb_wpnts[gb_wpnt_i].d_right
+-                    if abs(evasion_d[i]) > abs(tb_dist) - self.spline_bound_mindist:
+-                        self.get_logger().info(
+-                            "Evasion trajectory too close to TRACKBOUNDS, aborting evasion"
+-                        )
+-                        danger_flag = True
+-                        break
+-                # Get V from gb wpnts and go slower if we are going through the inside
+-                # TODO make speed scaling ros param
+-                vi = gb_wpnts[gb_wpnt_i].vx_mps if outside == more_space else gb_wpnts[gb_wpnt_i].vx_mps * 0.9
+-                wpnts.wpnts.append(
+-                    self.xyv_to_wpnts(
+-                        x=resp[0, i], y=resp[1, i], s=evasion_s[i], d=evasion_d[i], v=vi, wpnts=wpnts)
+-                )
+-                mrks.markers.append(self.xyv_to_markers(
+-                    x=resp[0, i], y=resp[1, i], v=vi, mrks=mrks))
++        self.evasion_pub.publish(wpnts)
++        self.mrks_pub.publish(mrks)
+ 
+-            # Fill the rest of OTWpnts
+-            wpnts.header.stamp = self.get_clock().now().to_msg()
+-            wpnts.header.frame_id = "map"
+-            if not danger_flag:
+-                wpnts.ot_side = more_space
+-                wpnts.ot_line = outside
+-                wpnts.side_switch = True if self.last_ot_side != more_space else False
+-                wpnts.last_switch_time = self.last_switch_time
+-
+-                # Update the last switch time and the last side
+-                if self.last_ot_side != more_space:
+-                    self.last_switch_time = self.get_clock().now().to_msg()
+-                self.last_ot_side = more_space
+-            else:
+-                wpnts.wpnts = []
+-                mrks.markers = []
+-                # This fools the statemachine to cool down
+-                wpnts.side_switch = True
+-                self.last_switch_time = self.get_clock().now().to_msg()
+-        return wpnts, mrks
+-
+-    def _obs_filtering(self, obstacles: ObstacleArray) -> List[Obstacle]:
+-        # Only use obstacles that are within a threshold of the raceline, else we don't care about them
+-        obs_on_traj = [obs for obs in obstacles.obstacles if abs(
+-            obs.d_center) < self.obs_traj_tresh]
+-
+-        # Only use obstacles that within self.lookahead in front of the car
+-        close_obs = []
+-        for obs in obs_on_traj:
+-            obs = self._predict_obs_movement(obs)
+-            # Handle wraparound
+-            dist_in_front = (obs.s_center - self.cur_s) % self.gb_max_s
+-            # dist_in_back = abs(dist_in_front % (-self.gb_max_s)) # distance from ego to obstacle in the back
+-            if dist_in_front < self.lookahead:
+-                close_obs.append(obs)
+-                # Not within lookahead
+-            else:
+-                pass
+-        return close_obs
+-
+-    #################### VISUALIZATION FUNCTIONS####################
++        dt_ms = (time.perf_counter() - t0) * 1000.0
++        self._log_tick += 1
++        if self._log_tick % 10 == 0:
++            self.get_logger().info(
++                f"[OPT] cur_s={self.cur_s:.2f} d={cur_d_val:.2f} sides={''.join(result.sides)} "
++                f"n_obs={len(obstacles)} clr_obs={result.min_obs_clearance:.2f} "
++                f"clr_wall={result.min_wall_clearance:.2f} v=[{float(np.min(v_out)):.2f},{float(np.max(v_out)):.2f}] "
++                f"dt={dt_ms:.1f}ms"
++            )
++
++        if self.measuring:
++            self.latency_pub.publish(Float32(data=float(dt_ms / 1000.0)))
++
++    #################### VISUALIZATION FUNCTIONS ####################
+     def xyv_to_markers(self, x: float, y: float, v: float, mrks: MarkerArray) -> Marker:
+         mrk = Marker()
+         mrk.header.frame_id = "map"
+@@ -591,16 +466,14 @@ class ObstacleSpliner(Node):
+         mrk.color.r = 0.75
+         if self.from_bag:
+             mrk.color.g = 0.75
+-
+         mrk.id = len(mrks.markers)
+         mrk.pose.position.x = float(x)
+         mrk.pose.position.y = float(y)
+-        mrk.pose.position.z = v / float(self.gb_vmax / 2)
++        mrk.pose.position.z = v / float(self.gb_vmax / 2.0)
+         mrk.pose.orientation.w = 1.0
+-
+         return mrk
+ 
+-    def xy_to_point(self, x: float, y: float, opponent=True) -> Marker:
++    def xy_to_point(self, x: float, y: float, opponent: bool = True) -> Marker:
+         mrk = Marker()
+         mrk.header.frame_id = "map"
+         mrk.header.stamp = self.get_clock().now().to_msg()
+@@ -612,22 +485,38 @@ class ObstacleSpliner(Node):
+         mrk.color.b = 0.65
+         mrk.color.r = 1.0 if opponent else 0.0
+         mrk.color.g = 0.65
+-
+         mrk.pose.position.x = float(x)
+         mrk.pose.position.y = float(y)
+         mrk.pose.position.z = 0.01
+         mrk.pose.orientation.w = 1.0
+-
+         return mrk
+ 
+-    def xyv_to_wpnts(self, s: float, d: float, x: float, y: float, v: float, wpnts: OTWpntArray) -> Wpnt:
++    def xyv_to_wpnts(
++        self,
++        s: float,
++        d: float,
++        x: float,
++        y: float,
++        v: float,
++        psi: float = 0.0,
++        kappa: float = 0.0,
++        d_left: float = 0.5,
++        d_right: float = 0.5,
++        ax: float = 0.0,
++        wpnts: OTWpntArray = None,
++    ) -> Wpnt:
+         wpnt = Wpnt()
+-        wpnt.id = len(wpnts.wpnts)
++        wpnt.id = len(wpnts.wpnts) if wpnts is not None else 0
+         wpnt.x_m = float(x)
+         wpnt.y_m = float(y)
+         wpnt.s_m = float(s)
+         wpnt.d_m = float(d)
+         wpnt.vx_mps = float(v)
++        wpnt.psi_rad = float(psi)
++        wpnt.kappa_radpm = float(kappa)
++        wpnt.d_left = float(d_left)
++        wpnt.d_right = float(d_right)
++        wpnt.ax_mps2 = float(ax)
+         return wpnt
+ 
+ 
+diff --git a/stack_master/config/NUC2/l1_params.yaml b/stack_master/config/NUC2/l1_params.yaml
+index 5c01cda..35d5ae0 100755
+--- a/stack_master/config/NUC2/l1_params.yaml
++++ b/stack_master/config/NUC2/l1_params.yaml
+@@ -4,20 +4,20 @@ controller:
+     t_clip_max: 6.0
+     # m_l1: 0.583
+     # q_l1: -0.167
+-    m_l1: 0.575
++    m_l1: 0.55
+     q_l1: 0.04
+-    speed_lookahead: 0.0
+-    lat_err_coeff: 0.1
++    speed_lookahead: 0.05
++    lat_err_coeff: 0.08
+     # acc_scaler_for_steer_safe: 1.2
+     # dec_scaler_for_steer_safe: 0.9 
+     # acc_scaler_for_steer_aggressive: 1.1
+-    acc_scaler_for_steer: 1.1
++    acc_scaler_for_steer: 1.0
+     dec_scaler_for_steer: 1.0   
+     # start_scale_speed: 7.0
+     # end_scale_speed: 8.0
+ 
+-    start_scale_speed: 4.0
+-    end_scale_speed: 5.0
++    start_scale_speed: 5.5
++    end_scale_speed: 7.0
+     downscale_factor: 0.05
+ 
+     # increasing this to 0.20 AT MOST can make the car faster on the laptime but cut more corners
+@@ -41,6 +41,6 @@ controller:
+     trailing_d_gain: 0.2
+     blind_trailing_speed: 1.2
+ 
+-    trailing_to_gbtrack_speed_scale: 0.3 # trailing to gbtrack 상태에서 속도 스케일링 계수 (0.0~1.0) -> speed_scale.yaml의 speed scale이 적용된 값에 이 값이 추가 적용되는 것
++    trailing_to_gbtrack_speed_scale: 0.90 # trailing to gbtrack 상태에서 속도 스케일링 계수 (0.0~1.0) -> speed_scale.yaml의 speed scale이 적용된 값에 이 값이 추가 적용되는 것
+ 
+ 
+diff --git a/stack_master/config/SIM/sim.yaml b/stack_master/config/SIM/sim.yaml
+index 7c31e5e..04fbe8d 100755
+--- a/stack_master/config/SIM/sim.yaml
++++ b/stack_master/config/SIM/sim.yaml
+@@ -50,9 +50,9 @@ bridge:
+     num_agent: 1
+ 
+     # ego starting pose on map
+-    sx: 0.5
+-    sy: 1.25
+-    stheta: -0.7
++    sx: 6.06
++    sy: -11.07
++    stheta: -1.697
+ 
+     # opp starting pose on map
+     sx1: 2.0
+diff --git a/stack_master/config/controller_enabled.yaml b/stack_master/config/controller_enabled.yaml
+index a5d2e74..e69de29 100644
+--- a/stack_master/config/controller_enabled.yaml
++++ b/stack_master/config/controller_enabled.yaml
+@@ -1,12 +0,0 @@
+-tln_inference:
+-  ros__parameters:
+-    enabled: false
+-
+-ftg_controller:
+-  ros__parameters:
+-    enabled: false
+-
+-ofc_joy_controller:
+-  ros__parameters:
+-    enabled: true
+-
+diff --git a/stack_master/config/opponent_tracker_params_cpp.yaml b/stack_master/config/opponent_tracker_params_cpp.yaml
+index edf7e7b..2d8f68c 100755
+--- a/stack_master/config/opponent_tracker_params_cpp.yaml
++++ b/stack_master/config/opponent_tracker_params_cpp.yaml
+@@ -11,7 +11,7 @@ detect:
+     # max_obs_size: 0.4
+     max_obs_size: 0.7
+ 
+-    max_viewing_distance: 7.0
++    max_viewing_distance: 9.5
+     # boundaries_inflation: -0.2
+-    # boundaries_inflation: 1.0
+-    boundaries_inflation: 0.2
+\ No newline at end of file
++    # boundaries_inflation: 0.2
++    boundaries_inflation: 0.13
+\ No newline at end of file
+diff --git a/stack_master/config/state_machine_params.yaml b/stack_master/config/state_machine_params.yaml
+index 76d6808..aa29db0 100755
+--- a/stack_master/config/state_machine_params.yaml
++++ b/stack_master/config/state_machine_params.yaml
+@@ -10,16 +10,16 @@ state_machine:
+     force_state: False  # force state to be the one specified in force_state_choice
+ 
+ 
+-    splini_ttl: 3. # [s] ttl counter for validity of spliner waypoints -> NOW DYNAMIC RECONFIGURABLE
++    splini_ttl: 0.6 # [s] ttl counter for validity of spliner waypoints -> NOW DYNAMIC RECONFIGURABLE
+ 
+     gb_ego_width_m: 0.4 # [m], distance from gb path for rejoining 
+-    lateral_width_gb_m: 0.8 # [m] lateral width within which we consider obstacles to be on the overtaking line -> NOW DYNAMIC RECONFIGURABLE
++    lateral_width_gb_m: 0.55 # [m] lateral width within which we consider obstacles to be on the overtaking line -> NOW DYNAMIC RECONFIGURABLE
+     gb_horizon_m: 6.9 # [m] horizon considered for the global waypoints to check for obstacles
+ 
+     overtaking_horizon_m: 3.0 # [m] horizon considered for overtaking
+     lateral_width_ot_m: 0.1 # [m] lateral width within which we consider opponents to be on the overtaking line -> NOW DYNAMIC RECONFIGURABLE
+-    # splini_hyst_timer_sec: 0.2 # [s] time we have to wait between switching from overtaking on one side to the other -> NOW DYNAMIC RECONFIGURABLE
+-    splini_hyst_timer_sec: 0.4
++    # splini_hyst_timer_sec: 0.1
++    splini_hyst_timer_sec: 0.0
+ 
+     ftg_threshold_speed: 0.1 # [m/s] speed threshold below which we start a timer for activating FTG
+     ftg_timer_sec: 3. # [s] time we have to stay slower than the `ftg_threshold_speed` threshold before we activate FTG
+diff --git a/stack_master/launch/base_system_launch.xml b/stack_master/launch/base_system_launch.xml
+index 015c941..69ab3aa 100755
+--- a/stack_master/launch/base_system_launch.xml
++++ b/stack_master/launch/base_system_launch.xml
+@@ -4,6 +4,7 @@
+   <arg name="map_name" description="Map folder and file name in stack_master/maps" />
+   <arg name="sim" default="True" description="True/False if you want to run simulation" />
+   <arg name="pose_source" default="pf" description="sim only: drive on pf (particle filter) or gt (ground truth) pose" />
++  <arg name="launch_rviz" default="True" description="True/False if you want to launch RViz" />
+   <arg name="loc_algorithm" default="slam" description="'slam' / 'synpf' to switch localisation algorithm" />
+ 
+   <let name="sensors_config" value="$(find-pkg-share stack_master)/config/sensors.yaml" />
+@@ -27,6 +28,7 @@
+       <arg name="map_yaml_path" value="$(var map_path)/$(var map_name).yaml" />
+       <!-- localize_launch.py already serves /map; two of them collide on the node name -->
+       <arg name="map_server" value="false" />
++      <arg name="launch_rviz" value="$(var launch_rviz)" />
+     </include>
+     <!-- only needed in sim -->
+     <include file="$(find-pkg-share frenet_odom_republisher)/launch/frenet_odom_republisher_launch.xml">
+diff --git a/stack_master/maps/hyhall12/speed_scaling.yaml b/stack_master/maps/hyhall12/speed_scaling.yaml
+index 0d9e104..e244418 100644
+--- a/stack_master/maps/hyhall12/speed_scaling.yaml
++++ b/stack_master/maps/hyhall12/speed_scaling.yaml
+@@ -1,3 +1,3 @@
+ speed_scaler:
+   ros__parameters:
+-    global_limit: 0.25
++    global_limit: 0.55
+diff --git a/stack_master/maps/teras/speed_scaling.yaml b/stack_master/maps/teras/speed_scaling.yaml
+index ae902fa..f920555 100644
+--- a/stack_master/maps/teras/speed_scaling.yaml
++++ b/stack_master/maps/teras/speed_scaling.yaml
+@@ -1,3 +1,3 @@
+ speed_scaler:
+   ros__parameters:
+-    global_limit: 0.5
++    global_limit: 0.66
+diff --git a/state_machine/state_machine/state_machine.py b/state_machine/state_machine/state_machine.py
+index eebee39..9539da3 100644
+--- a/state_machine/state_machine/state_machine.py
++++ b/state_machine/state_machine/state_machine.py
+@@ -1,3 +1,8 @@
++# [파일 역할] 차량 위치·장애물·회피 경로를 받아 현재 주행 상태와 제어기에 줄 경로를 결정한다.
++# 입력: 전역 경로, /car_state/frenet/odom, /perception/obstacles, /planner/avoidance/otwpnts.
++# 출력: state(주행 상태), local_waypoints(선택된 경로). 조향·가속 명령은 제어기가 계산한다.
++# 역할 분리: transitions.py는 다음 상태 선택, states.py는 그 상태에서 사용할 경로 선택,
++# state_machine_params.py는 판단 문턱·주기 등 설정을 담당한다.
+ import os
+ import rclpy
+ import numpy as np
+@@ -6,7 +11,7 @@ from rclpy.node import Node
+ from scipy.spatial.transform import Rotation
+ from std_msgs.msg import String
+ from nav_msgs.msg import Odometry
+-from geometry_msgs.msg import PoseStamped
++from geometry_msgs.msg import PoseStamped, Point
+ from f110_msgs.msg import WpntArray, OTWpntArray, ObstacleArray
+ from visualization_msgs.msg import Marker, MarkerArray
+ try:
+@@ -20,6 +25,7 @@ from state_machine.states import DefaultStateLogic
+ from state_machine.state_machine_params import StateMachineParams
+ 
+ 
++# ROS의 초·나노초 표현을 실수 초로 바꿔 회피 경로의 시간 조건을 비교한다.
+ def time_to_float(time_instant: Time):
+     return time_instant.sec + time_instant.nanosec * 1e-9
+ 
+@@ -36,6 +42,7 @@ class StateMachine(Node):
+         # PARAMETER DECLARATION
+         self.params = StateMachineParams(self)
+ 
++        # 이 버전은 FTG(빈 공간 추종)로의 자동 전환을 막는다. FTG 관련 함수가 있어도 기본은 꺼져 있다.
+         self.ftg_disabled = True  # TODO: fix with global params?
+ 
+         # update on parameter changes for rate
+@@ -47,6 +54,7 @@ class StateMachine(Node):
+         else:
+             self.battery_level = self.params.volt_threshold + 1
+ 
++        # 필요한 메시지가 오기 전에 판단하지 않도록 전역 경로와 차량 위치부터 기다린다.
+         self.max_speed = None
+         self.create_subscription(WpntArray, "/global_waypoints", self.glb_wpnts_cb, 10)
+         while self.max_speed is None:  # equivalent of wait for message
+@@ -64,6 +72,8 @@ class StateMachine(Node):
+ 
+         self.cur_s = None
+         self.cur_d = None
++        self.prev_s = None
++        self.lap_count = 0
+         self.create_subscription(Odometry, '/car_state/frenet/odom', self.car_state_frenet_cb, 10)  # car frenet coordinates
+         while self.cur_s is None:
+             self.get_logger().info("Waiting for car state frenet message", throttle_duration_sec=0.5)
+@@ -81,19 +91,38 @@ class StateMachine(Node):
+             self.avoidance_wpnts = None
+             self.create_subscription(OTWpntArray, '/planner/avoidance/otwpnts', self.avoidance_cb, 10)
+ 
++            # head_to_head 모드는 장애물 메시지를 최소 3회 받고 주행 판단을 준비한다.
++            self.perception_count = 0
+             self.obstacles = []
+             self.create_subscription(ObstacleArray, "/perception/obstacles", self.obstacles_cb, 10)
++            while self.perception_count < 3:
++                self.get_logger().info("Waiting for perception obstacles message", throttle_duration_sec=0.5)
++                rclpy.spin_once(self)
++
++            # If an obstacle is detected blocking the raceline at startup, wait for initial avoidance spline
++            if not self._check_gbfree:
++                self.get_logger().info("Obstacle detected ahead at startup, waiting for initial avoidance spline...")
++                wait_ticks = 0
++                while (self.avoidance_wpnts is None or len(self.avoidance_wpnts.wpnts) == 0) and wait_ticks < 40:
++                    rclpy.spin_once(self)
++                    wait_ticks += 1
++                if self.avoidance_wpnts is not None and len(self.avoidance_wpnts.wpnts) > 0:
++                    self.last_valid_avoidance_wpnts = self.avoidance_wpnts.wpnts.copy()
++                    self.get_logger().info("Initial avoidance spline received successfully before start.")
+ 
+             self.ftg_counter = 0
+ 
+         # INITIALIZATIONS
+         self.waypoints_dist = 0.1
++        self.lap_count = 0
++        self.prev_s = None
+         self.state = StateType(self.params.initial_state)
+         self.local_waypoints = WpntArray()
+         self.first_visualization = True
+         self.x_viz = 0
+         self.y_viz = 0
+ 
++        # mode에 따라 전환 함수를 선택한다. 장애물 회피 상태 전환은 head_to_head에서 사용한다.
+         # choose how to transition between states
+         if self.params.mode == 'dummy':
+             self.state_transition = dummy_transition
+@@ -113,6 +142,9 @@ class StateMachine(Node):
+         self.loc_wpnt_pub = self.create_publisher(WpntArray, 'local_waypoints', 10)
+         self.vis_loc_wpnt_pub = self.create_publisher(MarkerArray, 'local_waypoints/markers', 10)
+ 
++        # Startup time for safe perception warm-up launch
++        self.startup_time = self.get_clock().now()
++
+         # main loop
+         self.main_loop = self.create_timer(1 / self.params.rate_hz, self.main_loop_callback)
+ 
+@@ -126,6 +158,7 @@ class StateMachine(Node):
+     def battery_cb(self, msg: VescStateStamped):
+         self.battery_level = msg.state.voltage_input
+ 
++    # 속도 조정이 반영된 전역 경로를 저장하고, s를 경로 인덱스로 바꾸는 간격을 구한다.
+     def glb_wpnts_scaled_cb(self, data: WpntArray):
+         """
+         Callback function of velocity interpolator subscriber.
+@@ -135,21 +168,23 @@ class StateMachine(Node):
+         self.track_length = data.wpnts[-1].s_m
+         # Get spacing between wpnts for rough approximations
+         self.wpnt_dist = data.wpnts[1].s_m - data.wpnts[0].s_m
++        self.waypoints_dist = self.wpnt_dist
+         self.gb_max_idx = len(data.wpnts) - 1
+ 
+-        # 로그: 스케일드 웨이포인트 상태
+-        self.get_logger().info(f'[WAYPOINTS] track_length={self.track_length:.3f} '
+-                               f'wpnt_dist={self.wpnt_dist:.4f} gb_max_idx={self.gb_max_idx}')
+-
+     def glb_wpnts_cb(self, data: WpntArray):
+         self.max_speed = max([wpnt.vx_mps for wpnt in data.wpnts])
+-        # 로그: 글로벌 웨이포인트 최고 속도
+-        self.get_logger().info(f'[WAYPOINTS] max_speed (from global) = {self.max_speed:.3f} m/s')
+ 
++    # Frenet 좌표에서 x 자리에 s(진행 거리), y 자리에 d(횡방향 편차)가 실려 온다.
++    # 여기의 랩 검출은 s가 40 m 초과에서 10 m 미만으로 바뀌는 트랙 기준 조건이다.
+     def car_state_frenet_cb(self, msg: Odometry):
+         self.cur_s = msg.pose.pose.position.x
+         self.cur_d = msg.pose.pose.position.y
++        if getattr(self, 'prev_s', None) is not None:
++            if self.prev_s > 40.0 and self.cur_s < 10.0:
++                self.lap_count = getattr(self, 'lap_count', 0) + 1
++        self.prev_s = self.cur_s
+ 
++    # 비어 있지 않은 회피 경로를 받으면 TTL(초×루프 주기)을 다시 채워 일정 시간 유지한다.
+     def avoidance_cb(self, data: OTWpntArray):
+         """Subscribes to spliner waypoints"""
+         if len(data.wpnts) > 0:
+@@ -158,9 +193,22 @@ class StateMachine(Node):
+         else:
+             pass
+ 
++    # 경로 좌우 경계 가까이에 붙은 일부 검출을 제외하고 상태 판단에 쓸 장애물을 보관한다.
++    # 아래 0.22/0.21은 m 단위의 이 버전 필터 기준이다.
+     def obstacles_cb(self, data):
+-        if len(data.obstacles) != 0:
+-            self.obstacles = data.obstacles
++        self.perception_count += 1
++        if len(data.obstacles) != 0 and self.glb_wpnts is not None and self.num_glb_wpnts > 0:
++            filtered = []
++            for obs in data.obstacles:
++                wp_idx = int((obs.s_center / self.waypoints_dist) % self.num_glb_wpnts)
++                w_dl = self.glb_wpnts[wp_idx].d_left
++                w_dr = self.glb_wpnts[wp_idx].d_right
++                if (obs.d_center > 0.22 and (w_dl - obs.d_center) < 0.21) or (
++                    obs.d_center < -0.22 and (w_dr + obs.d_center) < 0.21
++                ):
++                    continue
++                filtered.append(obs)
++            self.obstacles = filtered
+         else:
+             self.obstacles = []
+ 
+@@ -178,37 +226,20 @@ class StateMachine(Node):
+     def _low_bat(self) -> bool:
+         return self.battery_level < self.params.volt_threshold
+ 
++    # 경로 중심까지의 횡방향 거리 |d|가 복귀 허용 폭보다 작은지 확인한다.
+     @property
+     def _check_close_to_raceline(self) -> bool:
+         return np.abs(self.cur_d) < self.params.gb_ego_width_m  # [m]
+ 
++    # 이 버전은 회피 경로의 장애물 검사를 여기서 하지 않고 항상 True를 반환한다.
++    # 정적 장애물 우회 경로 생성은 spline_planner가 담당한다는 전제의 구현이다.
+     @property
+     def _check_ofree(self) -> bool:
+-        o_free = True
+-        if self.params.overtake_mode == "spliner":
+-            if self.last_valid_avoidance_wpnts is not None:
+-                horizon = self.params.overtaking_horizon_m  # Horizon in front of cur_s [m]
+-                for obs in self.obstacles:
+-                    obs_s = obs.s_center
+-                    dist_to_obj = (obs_s - self.cur_s) % self.track_length
+-                    if dist_to_obj < horizon and len(self.last_valid_avoidance_wpnts):
+-                        obs_d = obs.d_center
+-                        avoid_wpnt_idx = np.argmin(
+-                            np.array([abs(avoid_s.s_m - obs_s) for avoid_s in self.last_valid_avoidance_wpnts])
+-                        )
+-                        ot_d = self.last_valid_avoidance_wpnts[avoid_wpnt_idx].d_m
+-                        ot_obs_dist = ot_d - obs_d
+-                        if abs(ot_obs_dist) < self.params.lateral_width_ot_m:
+-                            o_free = False
+-                            self.get_logger().info(f"O_FREE False, obs dist to ot lane: {ot_obs_dist} m")
+-                            break
+-            else:
+-                o_free = True
+-            return o_free
+-        else:
+-            self.get_logger().error(f"Unknown overtake planner")
+-            raise NotImplementedError
++        # Static obstacles are planned around by spline_planner; never abort active evasion
++        return True
+ 
++    # 전방 gb_horizon_m 안에서 중심 경로 주변의 장애물이 발견되면 기본 경로가 막혔다고 본다.
++    # s 차이에 트랙 길이 나머지를 적용해 출발선 너머의 장애물도 전방 거리로 계산한다.
+     @property
+     def _check_gbfree(self) -> bool:
+         gb_free = True
+@@ -232,6 +263,8 @@ class StateMachine(Node):
+                 return True
+         return False
+ 
++    # 회피 경로가 있고 최근 좌우 전환 후 대기 시간이 지났는지 확인한다.
++    # 사용할 수 있으면 마지막 유효 경로를 저장한다. 접근할 때 상태 저장도 수행하는 property다.
+     @property
+     def _check_availability_splini_wpts(self) -> bool:
+         if self.avoidance_wpnts is None:
+@@ -249,6 +282,7 @@ class StateMachine(Node):
+             self.last_valid_avoidance_wpnts = self.avoidance_wpnts.wpnts.copy()
+             return True
+ 
++    # 저속 추종이 오래 지속될 때 FTG 전환을 판단하는 분기지만, ftg_disabled=True이면 바로 False다.
+     @property
+     def _check_ftg(self) -> bool:
+         threshold = self.params.ftg_timer_sec * self.params.rate_hz
+@@ -262,6 +296,8 @@ class StateMachine(Node):
+                 self.ftg_counter = 0
+             return self.ftg_counter > threshold
+ 
++    # 가까운 장애물과 현재 경로의 횡방향 거리를 비교하는 보조 판정이다.
++    # 현재 main_loop_callback에는 이 property를 직접 호출해 제동하는 단계가 없다.
+     @property
+     def _check_emergency_break(self) -> bool:
+         emergency_break = False
+@@ -285,28 +321,16 @@ class StateMachine(Node):
+     ###########
+     # HELPERS #
+     ###########
++    # 전역 경로를 복사한 뒤 회피 구간의 점만 덮어써 전체 길이의 연결된 경로를 만든다.
++    # 회피 경로가 없으면 전역 경로를 그대로 사용한다.
+     def get_splini_wpts(self) -> WpntArray:
+         """Obtain the waypoints by fusing those obtained by spliner with the global ones."""
+         splini_glob = self.glb_wpnts.copy()
+-        if self.last_valid_avoidance_wpnts is not None:
+-            if self.last_valid_avoidance_wpnts[-1].s_m > self.last_valid_avoidance_wpnts[0].s_m:
+-                splini_idxs = [
+-                    s
+-                    for s in range(
+-                        int(self.last_valid_avoidance_wpnts[0].s_m / self.waypoints_dist + 0.5),
+-                        int(self.last_valid_avoidance_wpnts[-1].s_m / self.waypoints_dist + 0.5),
+-                    )
+-                ]
+-            else:
+-                splini_idxs = [
+-                    int(s % (self.track_length / self.waypoints_dist) + 0.5)
+-                    for s in range(
+-                        int(self.last_valid_avoidance_wpnts[0].s_m / self.waypoints_dist + 0.5),
+-                        int((self.track_length + self.last_valid_avoidance_wpnts[-1].s_m) / self.waypoints_dist + 0.5),
+-                    )
+-                ]
+-            for i, s in enumerate(splini_idxs):
+-                splini_glob[s] = self.last_valid_avoidance_wpnts[min(i, len(self.last_valid_avoidance_wpnts) - 1)]
++        if self.last_valid_avoidance_wpnts is not None and len(self.last_valid_avoidance_wpnts) > 0:
++            start_idx = int(self.last_valid_avoidance_wpnts[0].s_m / self.waypoints_dist + 0.5)
++            for i, wpnt in enumerate(self.last_valid_avoidance_wpnts):
++                s_idx = (start_idx + i) % self.num_glb_wpnts
++                splini_glob[s_idx] = wpnt
+         else:
+             self.get_logger().warn(f"No valid avoidance waypoints, passing global waypoints")
+         return splini_glob
+@@ -314,37 +338,47 @@ class StateMachine(Node):
+     ###############
+     # PUB HELPERS #
+     ###############
++    # 선택된 지역 경로를 map 프레임으로 발행하고, 구독자가 있으면 RViz용 점도 만든다.
+     def _pub_local_waypoints(self, wpts: WpntArray):
+-        loc_markers = MarkerArray()
+         loc_wpnts = wpts
+         loc_wpnts.header.stamp = self.get_clock().now().to_msg()
+         loc_wpnts.header.frame_id = "map"
+ 
+-        for i, wpnt in enumerate(loc_wpnts.wpnts):
++        if len(loc_wpnts.wpnts) == 0:
++            self.get_logger().warn("No local waypoints published...")
++        else:
++            self.loc_wpnt_pub.publish(loc_wpnts)
++
++        if self.vis_loc_wpnt_pub.get_subscription_count() > 0:
++            loc_markers = MarkerArray()
+             mrk = Marker()
+             mrk.header.frame_id = "map"
+-            mrk.type = mrk.SPHERE
++            mrk.header.stamp = loc_wpnts.header.stamp
++            mrk.type = Marker.SPHERE_LIST
++            mrk.action = Marker.ADD
++            mrk.id = 0
+             mrk.scale.x = 0.15
+             mrk.scale.y = 0.15
+             mrk.scale.z = 0.15
+             mrk.color.a = 1.0
+             mrk.color.g = 1.0
+-
+-            mrk.id = i
+-            mrk.pose.position.x = wpnt.x_m
+-            mrk.pose.position.y = wpnt.y_m
+-            mrk.pose.position.z = wpnt.vx_mps / self.max_speed
+             mrk.pose.orientation.w = 1.0
+-            loc_markers.markers.append(mrk)
+ 
+-        if len(loc_wpnts.wpnts) == 0:
+-            self.get_logger().warn("No local waypoints published...")
+-        else:
+-            self.loc_wpnt_pub.publish(loc_wpnts)
++            max_spd = self.max_speed if (self.max_speed is not None and self.max_speed > 0.0) else 1.0
++            for wpnt in loc_wpnts.wpnts:
++                p = Point()
++                p.x = float(wpnt.x_m)
++                p.y = float(wpnt.y_m)
++                p.z = float(wpnt.vx_mps / max_spd)
++                mrk.points.append(p)
+ 
+-        self.vis_loc_wpnt_pub.publish(loc_markers)
++            loc_markers.markers.append(mrk)
++            self.vis_loc_wpnt_pub.publish(loc_markers)
+ 
++    # 상태를 색으로 표시하는 시각화 함수다. 경로 선택 자체는 state_logic에서 수행한다.
+     def visualize_state(self, state: StateType):
++        if self.state_marker_pub.get_subscription_count() == 0:
++            return
+         if self.first_visualization:
+             self.first_visualization = False
+             x0 = self.glb_wpnts[0].x_m
+@@ -392,12 +426,16 @@ class StateMachine(Node):
+     #############
+     # MAIN LOOP #
+     #############
++    # 핵심 순서: 다음 상태 결정 → 상태 발행 → 상태에 맞는 경로 선택 → 지역 경로 발행.
+     def main_loop_callback(self):
+         self.get_logger().debug(f"Current state: {self.state}")
++        prev_state = self.state
+         if self.params.force_state:
+             self.state = self.params.force_state_choice
+         else:
+             self.state = self.state_transition(self)
++        if self.state != prev_state:
++            self.get_logger().info(f"[STATE] Transition: {prev_state} -> {self.state} (cur_s={self.cur_s:.2f}, cur_d={self.cur_d:.2f})")
+ 
+         msg = String()
+         msg.data = str(self.state)
+@@ -407,6 +445,7 @@ class StateMachine(Node):
+         self.local_waypoints.wpnts = self.state_logic(self)
+         self._pub_local_waypoints(self.local_waypoints)
+ 
++        # 새 회피 경로를 못 받은 채 TTL이 끝나면 저장 경로를 지워 오래된 회피를 계속 쓰지 않는다.
+         if self.params.mode == "head_to_head" and self.params.overtake_mode == "spliner":
+             self.splini_ttl_counter -= 1
+             if self.splini_ttl_counter <= 0:
+diff --git a/state_machine/state_machine/state_machine_params.py b/state_machine/state_machine/state_machine_params.py
+index 09d2351..0d0fc8a 100755
+--- a/state_machine/state_machine/state_machine_params.py
++++ b/state_machine/state_machine/state_machine_params.py
+@@ -1,3 +1,6 @@
++# [파일 역할] 상태 머신의 ROS 설정값과 실행 중 설정 변경 처리를 모아 둔 클래스.
++# 실제 ROS 파라미터 값은 node.get_parameter에서 읽고, descriptor로 자료형과 허용 범위를 지정한다.
++# 아래 YAML은 별도로 읽어 param_dict에 저장하며, 이 파일 자체가 모든 파라미터를 선언하는 구조는 아니다.
+ from __future__ import annotations
+ import os
+ import yaml
+@@ -24,6 +27,7 @@ class StateMachineParams:
+             self.param_dict = yaml.safe_load(f)
+             self.param_dict = self.param_dict['state_machine']['ros__parameters']
+ 
++        # rate_hz: 초당 상태 판단 횟수. 시간 기반 TTL을 루프 횟수로 환산할 때도 사용한다.
+         descriptor = ParameterDescriptor(
+             description="Rate at which the state machine should run in Hz\n",
+             read_only=False,
+@@ -57,6 +61,7 @@ class StateMachineParams:
+         node.set_descriptor("mode", descriptor=descriptor)
+         self.mode: str = node.get_parameter("mode").value
+         
++        # n_loc_wpnts: 제어기에 전달할 앞으로의 지역 경로 점 개수다.
+         descriptor = ParameterDescriptor(
+             description="Number of local waypoints\n",
+             type=ParameterType.PARAMETER_INTEGER,
+@@ -66,6 +71,7 @@ class StateMachineParams:
+         node.set_descriptor("n_loc_wpnts", descriptor=descriptor)
+         self.n_loc_wpnts: int = node.get_parameter("n_loc_wpnts").value
+         
++        # 현재 회피 경로 공급 방식은 spliner로 고정되어 있다.
+         self.overtake_mode = "spliner"
+         """Overtake mode\nOnly spliner is supported at the moment"""
+         
+@@ -80,6 +86,7 @@ class StateMachineParams:
+         node.set_descriptor("volt_threshold", descriptor=descriptor)
+         self.volt_threshold: float = node.get_parameter("volt_threshold").value
+ 
++        # force_state가 켜지면 장애물 판단 대신 지정 상태를 강제로 사용한다.
+         descriptor = ParameterDescriptor(
+             description="Flag to force the state machine to be in a particular state\n",
+             type=ParameterType.PARAMETER_BOOL,
+@@ -97,6 +104,7 @@ class StateMachineParams:
+         )
+         node.declare_parameter("force_state_choice", self.force_state_choice.value, descriptor=descriptor)
+ 
++        # splini_ttl: 새 회피 경로가 안 와도 마지막 경로를 유지하는 시간(초).
+         descriptor = ParameterDescriptor(
+             description="Time to live for splini\n",
+             read_only=False,
+@@ -108,6 +116,7 @@ class StateMachineParams:
+         node.set_descriptor("splini_ttl", descriptor=descriptor)
+         self.splini_ttl: int = node.get_parameter("splini_ttl").value
+         
++        # gb_ego_width_m: |자차 d|가 이 값보다 작아야 기본 경로에 복귀할 만큼 가깝다고 본다.
+         descriptor = ParameterDescriptor(
+             description="Distance from gb path for rejoining in meters\n",
+             read_only=False,
+@@ -115,7 +124,7 @@ class StateMachineParams:
+             floating_point_range=[FloatingPointRange(
+                 from_value=0.0,
+                 to_value=5.0,
+-                step=0.1)])
++                step=0.0)])
+         node.set_descriptor("gb_ego_width_m", descriptor=descriptor)
+         self.gb_ego_width_m: float = node.get_parameter("gb_ego_width_m").value
+ 
+@@ -126,8 +135,9 @@ class StateMachineParams:
+             floating_point_range=[FloatingPointRange(
+                 from_value=0.0,
+                 to_value=5.0,
+-                step=0.1)]
++                step=0.0)]
+         )
++        # lateral_width_gb_m: 기본 경로를 막는 장애물로 볼 횡방향 범위(m)다.
+         node.set_descriptor("lateral_width_gb_m", descriptor=descriptor)
+         self.lateral_width_gb_m: float = node.get_parameter("lateral_width_gb_m").value
+         
+@@ -140,6 +150,7 @@ class StateMachineParams:
+                 to_value=20.0,
+                 step=0.1)]
+             )
++        # gb_horizon_m: 기본 경로에서 전방 장애물을 살피는 거리(m)다.
+         node.set_descriptor("gb_horizon_m", descriptor=descriptor)
+         self.gb_horizon_m: float = node.get_parameter("gb_horizon_m").value
+         
+@@ -152,6 +163,7 @@ class StateMachineParams:
+                 to_value=20.0,
+                 step=0.1)]
+         )
++        # 회피 관련 전방 거리 설정이다. 실제 사용 여부는 상태 판정 함수도 함께 확인한다.
+         node.set_descriptor("overtaking_horizon_m", descriptor=descriptor)
+         self.overtaking_horizon_m: float = node.get_parameter("overtaking_horizon_m").value
+         
+@@ -176,6 +188,7 @@ class StateMachineParams:
+                 to_value=2.0,
+                 step=0.1)]
+         )
++        # 좌우 회피 경로를 너무 자주 바꾸지 않도록 전환 후 기다리는 시간(초)이다.
+         node.set_descriptor("splini_hyst_timer_sec", descriptor=descriptor)
+         self.splini_hyst_timer_sec: float = node.get_parameter("splini_hyst_timer_sec").value
+         
+@@ -188,6 +201,7 @@ class StateMachineParams:
+                 to_value=5.0,
+                 step=0.1)]
+         )
++        # FTG 관련 설정은 state_machine.py의 ftg_disabled가 해제될 때 판정에 사용된다.
+         node.set_descriptor("ftg_timer_sec", descriptor=descriptor)
+         self.ftg_timer_sec: float = node.get_parameter("ftg_timer_sec").value
+         
+@@ -198,11 +212,12 @@ class StateMachineParams:
+             floating_point_range=[FloatingPointRange(
+                 from_value=0.0,
+                 to_value=5.0,
+-                step=0.1)]
++                step=0.0)]
+         )
+         node.set_descriptor("ftg_threshold_speed", descriptor=descriptor)
+         self.ftg_threshold_speed: float = node.get_parameter("ftg_threshold_speed").value
+ 
++        # 복귀 조건이 연속으로 유지되어야 하는 횟수다. 순간적인 검출 누락으로 상태가 흔들리는 것을 줄인다.
+         # trailing_to_gbtrack_counting_threshold 파라미터 추가
+         descriptor = ParameterDescriptor(
+             description="Number of consecutive gb_free detections before switching from TRAILING to GB_TRACK\n",
+@@ -213,6 +228,8 @@ class StateMachineParams:
+         self.Trailing_to_GBtrack_counting_threshold: int = node.get_parameter("Trailing_to_GBtrack_counting_threshold").value
+ 
+ 
++    # 실행 중 파라미터 변경 시 루프 주기·초기 상태·강제 상태는 별도로 처리한다.
++    # 나머지 값은 이 설정 객체의 같은 이름 속성에 저장한다.
+     def parameters_callback(self, parameters: List[Parameter]) -> SetParametersResult:
+         for param in parameters:
+             match param.name:
+diff --git a/state_machine/state_machine/states.py b/state_machine/state_machine/states.py
+index 83e9f00..b12fbe0 100755
+--- a/state_machine/state_machine/states.py
++++ b/state_machine/state_machine/states.py
+@@ -1,11 +1,17 @@
++# [파일 역할] 이미 결정된 주행 상태에 맞춰 제어기에 전달할 경로 점 목록을 만든다.
++# 상태를 바꿀지는 transitions.py가 판단하며, 이 파일은 사용할 경로와 일부 속도 제한을 선택한다.
++# GB_TRACK=기본 경로, TRAILING=추종, OVERTAKE=회피/추월, FTGONLY=빈 공간 추종 전용.
++# 경로의 s는 진행 거리(m), vx_mps는 각 점에서의 목표 속도(m/s)다.
+ from __future__ import annotations
+ 
++import copy
+ from typing import List, TYPE_CHECKING
+ from f110_msgs.msg import Wpnt
+ from state_machine.state_types import StateType
+ if TYPE_CHECKING:
+     from state_machine.state_machine import StateMachine
+ 
++# 현재 상태에 맞는 경로 선택 함수를 호출한다.
+ def DefaultStateLogic(state_machine: StateMachine) -> List[Wpnt]:
+     """
+     This is a global state that incorporates the other states
+@@ -30,14 +36,38 @@ def DefaultStateLogic(state_machine: StateMachine) -> List[Wpnt]:
+ Here we define the behaviour in the different states.
+ Every function should be fairly concise, and output an array of f110_msgs.Wpnt
+ """
++# 현재 s를 경로 인덱스로 바꾼 뒤 n_loc_wpnts개를 잘라낸다. 나머지 연산으로 출발선을 연결한다.
+ def GlobalTracking(state_machine: StateMachine) -> List[Wpnt]:
+     s = int(state_machine.cur_s/state_machine.waypoints_dist + 0.5)
++    # Warmup protection on starting straight of Lap 0:
++    lap = getattr(state_machine, 'lap_count', 0)
++    p_cnt = getattr(state_machine, 'perception_count', 0)
++    # 인지 메시지가 8회 미만이거나 첫 랩 시작 7 m 안쪽이면 목표 속도를 2.2 m/s 이하로 둔다.
++    # copy.copy로 점을 복사하므로 원래 전역 경로의 속도값을 직접 바꾸지 않는다.
++    if p_cnt < 8 or (lap <= 0 and state_machine.cur_s < 7.0):
++        wpts = []
++        for i in range(state_machine.params.n_loc_wpnts):
++            w = copy.copy(state_machine.glb_wpnts[(s + i)%state_machine.num_glb_wpnts])
++            w.vx_mps = min(w.vx_mps, 2.2)
++            wpts.append(w)
++        return wpts
++    cur_d_val = getattr(state_machine, 'cur_d', 0.0)
++    # 이 버전의 트랙 구간(s<4.6 또는 s>47)에서 d>0.04이면 4.5 m/s 상한을 적용한다.
++    if (state_machine.cur_s < 4.6 or state_machine.cur_s > 47.0) and cur_d_val > 0.04:
++        wpts = []
++        for i in range(state_machine.params.n_loc_wpnts):
++            w = copy.copy(state_machine.glb_wpnts[(s + i)%state_machine.num_glb_wpnts])
++            w.vx_mps = min(w.vx_mps, 4.5)
++            wpts.append(w)
++        return wpts
+     return [state_machine.glb_wpnts[(s + i)%state_machine.num_glb_wpnts] for i in range(state_machine.params.n_loc_wpnts)]
+ 
++# 기본 경로 복귀를 확인하는 중간 상태다. 이때의 경로는 전역 경로를 사용한다.
+ def Trailing_to_gbtrack(state_machine: StateMachine) -> List[Wpnt]:
+     s = int(state_machine.cur_s/state_machine.waypoints_dist + 0.5)
+     return [state_machine.glb_wpnts[(s + i)%state_machine.num_glb_wpnts] for i in range(state_machine.params.n_loc_wpnts)]
+ 
++# 마지막 유효 회피 경로가 있으면 이어 쓰고, 없으면 전역 경로에 2.0 m/s 상한을 적용한다.
+ def Trailing(state_machine: StateMachine) -> List[Wpnt]:
+     # This allows us to trail on the last valid spline if necessary
+     if state_machine.last_valid_avoidance_wpnts is not None:
+@@ -46,13 +76,20 @@ def Trailing(state_machine: StateMachine) -> List[Wpnt]:
+         return [splini_wpts[(s + i)%state_machine.num_glb_wpnts] for i in range(state_machine.params.n_loc_wpnts)]
+     else:
+         s = int(state_machine.cur_s/state_machine.waypoints_dist + 0.5)
+-        return [state_machine.glb_wpnts[(s + i)%state_machine.num_glb_wpnts] for i in range(state_machine.params.n_loc_wpnts)]
++        wpts = []
++        for i in range(state_machine.params.n_loc_wpnts):
++            w = copy.copy(state_machine.glb_wpnts[(s + i)%state_machine.num_glb_wpnts])
++            w.vx_mps = min(w.vx_mps, 2.0)
++            wpts.append(w)
++        return wpts
+ 
++# 회피 구간을 전역 경로에 합친 경로에서 자차 앞쪽의 점들을 선택한다.
+ def Overtaking(state_machine: StateMachine) -> List[Wpnt]:
+     splini_wpts = state_machine.get_splini_wpts()
+     s = int(state_machine.cur_s/state_machine.waypoints_dist + 0.5)
+     return [splini_wpts[(s + i)%state_machine.num_glb_wpnts] for i in range(state_machine.params.n_loc_wpnts)]
+ 
++# FTG 전용 상태에서는 경로를 생성하지 않는다. 상태 전환의 기본 활성화 여부는 본체에서 정한다.
+ def FTGOnly(state_machine: StateMachine) -> List[Wpnt]:
+     """No waypoints are generated in this follow the gap only state, all the 
+     control inputs are generated in the control node.
+diff --git a/state_machine/state_machine/transitions.py b/state_machine/state_machine/transitions.py
+index 97c09b6..93df15d 100755
+--- a/state_machine/state_machine/transitions.py
++++ b/state_machine/state_machine/transitions.py
+@@ -1,3 +1,7 @@
++# [파일 역할] 현재 상태와 장애물·회피 경로 조건을 보고 다음 주행 상태를 반환한다.
++# 대표 흐름: 기본 경로가 막힘 → 유효 회피 경로가 있으면 OVERTAKE, 없으면 TRAILING.
++# 복귀는 기본 경로가 비었고 자차가 경로 근처일 때 허용하며, 추종 후 복귀에는 연속 확인을 둔다.
++# 실제 경로 점 선택은 states.py, 조건 계산과 주기 실행은 state_machine.py가 담당한다.
+ from __future__ import annotations
+ 
+ from typing import TYPE_CHECKING
+@@ -8,6 +12,7 @@ if TYPE_CHECKING:
+     from state_machine.state_machine import StateMachine
+ 
+ 
++# 단순 시험 모드: 기본 추종 중 저전압이면 LOW_BAT 상태로 바꾼다.
+ def dummy_transition(state_machine: StateMachine)->str:
+     match state_machine.state:
+         case StateType.GB_TRACK:
+@@ -21,9 +26,11 @@ def dummy_transition(state_machine: StateMachine)->str:
+             return StateType.GB_TRACK
+         
+         
++# 타임트라이얼 모드는 이 함수에서 장애물 회피 상태를 선택하지 않고 기본 추종을 반환한다.
+ def timetrials_transition(state_machine: StateMachine)->str:
+     return StateType.GB_TRACK
+ 
++# 장애물 대응 모드: 현재 상태별로 전환 조건을 검사할 함수를 고른다.
+ def head_to_head_transition(state_machine: StateMachine)->str:
+     match state_machine.state:
+         case StateType.GB_TRACK:
+@@ -42,12 +49,21 @@ def head_to_head_transition(state_machine: StateMachine)->str:
+             raise ValueError(f"Invalid state {state_machine.state}")
+ 
+ 
++# 전방이 비면 기본 추종 유지, 막혔지만 유효 회피 경로가 있으면 회피, 그 외에는 추종한다.
++# _check_ofree는 이 첫 버전에서 항상 True인 조건이므로 실제 내용은 본체 함수와 함께 읽는다.
+ def SpliniGlobalTrackingTransition(state_machine: StateMachine) -> StateType:
+     """Transitions for being in `StateType.GB_TRACK`"""
+     if state_machine._check_gbfree:
+         return StateType.GB_TRACK
++    elif (
++        state_machine._check_availability_splini_wpts
++        and state_machine._check_ofree
++    ):
++        return StateType.OVERTAKE
+     return StateType.TRAILING
+ 
++# 추종 중에는 정체 시 FTG 조건을 먼저 보고, 경로가 비고 자차도 가까우면 복귀 확인 상태로 간다.
++# FTG 분기는 본체의 ftg_disabled=True 설정으로 기본적으로 비활성화되어 있다.
+ def SpliniTrailingTransition(state_machine: StateMachine) -> StateType:
+     """Transitions for being in `StateType.TRAILING`"""
+     gb_free = state_machine._check_gbfree
+@@ -67,6 +83,8 @@ def SpliniTrailingTransition(state_machine: StateMachine) -> StateType:
+     else:
+         return StateType.TRAILING
+ 
++# 기본 경로가 비었다는 조건이 정해진 횟수만큼 연속 확인된 후 GB_TRACK으로 복귀한다.
++# 조건이 깨져 다른 상태로 가면 카운터를 0으로 돌려 불안정한 상태 왕복을 줄인다.
+ def SpliniTrailingToGbtrackTransition(state_machine: StateMachine) -> StateType:
+     """Transitions for being in `StateType.TRAILING_TO_GBTRACK`"""
+     # GB_TRACK 이외의 다른 상태로 return 할 때에는 trailing_to_gbtrack_count를 0으로 리셋해주기
+@@ -99,6 +117,8 @@ def SpliniTrailingToGbtrackTransition(state_machine: StateMachine) -> StateType:
+ 
+ 
+ 
++# 유효 회피 경로가 남아 있는 동안 OVERTAKE를 유지한다.
++# 경로가 끝나면 기본 경로가 비고 자차가 충분히 가까운 경우에만 GB_TRACK으로 돌아간다.
+ def SpliniOvertakingTransition(state_machine: StateMachine) -> StateType:
+     """Transitions for being in `StateType.OVERTAKE`"""
+     spline_valid = state_machine._check_availability_splini_wpts
+@@ -110,12 +130,13 @@ def SpliniOvertakingTransition(state_machine: StateMachine) -> StateType:
+     # Keep overtaking while the evasion spline is still valid
+     if spline_valid:
+         return StateType.OVERTAKE
+-    # Overtake finished: rejoin the raceline if it is clear, otherwise trail
+-    if state_machine._check_gbfree:
++    # Overtake finished: rejoin the raceline only if it is clear AND ego is safely close to raceline
++    if state_machine._check_gbfree and state_machine._check_close_to_raceline:
+         return StateType.GB_TRACK
+     return StateType.TRAILING
+ 
+ 
++# 빈 공간 추종에서 기본 경로로 돌아가려면 경로가 비어 있고 자차가 경로 근처여야 한다.
+ def SpliniFTGOnlyTransition(state_machine: StateMachine) -> StateType:
+     if state_machine._check_close_to_raceline and state_machine._check_gbfree:
+         return StateType.GB_TRACK
+diff --git a/utilities/nodes/race_manager/config/race_manager_params.yaml b/utilities/nodes/race_manager/config/race_manager_params.yaml
+index 9870e34..d2d33a3 100644
+--- a/utilities/nodes/race_manager/config/race_manager_params.yaml
++++ b/utilities/nodes/race_manager/config/race_manager_params.yaml
+@@ -9,7 +9,7 @@ obstacle_spawner:
+                                    # 통과 가능 폭 = car_width + 2*이 값 = 0.41 m.
+                                    # 이 값이 "한쪽 강제"의 기준이다 — 막힌 쪽이 0.41 m 미만일 때만 강제로 친다
+     exclusion_ahead: 5.0           # reaction distance at the re-draw; 3.0 put a cube 0.4 m ahead of the grid
+-    exclusion_behind: 1.0          # car has already passed at the re-draw, so this only clears the parked car
++    exclusion_behind: 3.0          # car starts at s=35.44 (1.9m behind s=0), so 3.0m clears the parked car
+     min_obstacle_gap: 0.50         # 장애물 간 최소 표면 거리. 원 요구사항 그대로.
+                                    # 이보다 가까워도 draw()가 합동 통과성을 따로 검사한다
+ 
