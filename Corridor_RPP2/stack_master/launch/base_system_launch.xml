@@ -1,0 +1,89 @@
+<!-- -*- mode: XML -*- -->
+<launch>
+  <arg name="racecar_version" default="NUC2" description="'SIM' / 'NUCx'" />
+  <arg name="map_name" description="Map folder and file name in stack_master/maps" />
+  <arg name="sim" default="True" description="True/False if you want to run simulation" />
+  <!-- 시뮬레이션에서 주행에 사용할 위치 입력을 선택한다. 기본값은 PF 위치 추정이다. -->
+  <arg name="pose_source" default="pf" description="sim only: drive on pf (particle filter) or gt (ground truth) pose" />
+  <arg name="loc_algorithm" default="slam" description="'slam' / 'synpf' to switch localisation algorithm" />
+
+  <let name="sensors_config" value="$(find-pkg-share stack_master)/config/sensors.yaml" />
+  <let name="mux_config" value="$(find-pkg-share stack_master)/config/mux.yaml" />
+  <let name="joy_teleop_config"
+    value="$(find-pkg-share stack_master)/config/$(var racecar_version)/joy_teleop.yaml" />
+  <let name="vesc_config"
+    value="$(find-pkg-share stack_master)/config/$(var racecar_version)/vesc.yaml" />
+
+  <!-- Note: This is merely the share path (read-only) as the base_system
+    is not expected to modify maps in any way. -->
+
+  <!-- <let name="map_path" value="$(find-pkg-share stack_master)/maps/$(var map_name)" /> -->
+  <!-- 설치된 stack_master 패키지 위치를 기준으로 소스의 맵 폴더를 찾는다. -->
+  <let name="maps_root" value="$(find-pkg-prefix stack_master)/../../stack_master/maps" />
+  <let name="map_path" value="$(var maps_root)/$(var map_name)" />
+
+
+  <!-- launch simulator -->
+  <group if="$(var sim)">
+    <include file="$(find-pkg-share f1tenth_gym_ros)/launch/gym_bridge_launch.py">
+      <arg name="map_yaml_path" value="$(var map_path)/$(var map_name).yaml" />
+      <!-- localize_launch.py already serves /map; two of them collide on the node name -->
+      <!-- 위치 추정 런치가 /map을 제공하므로 시뮬레이터 쪽 맵 서버는 끈다. -->
+      <arg name="map_server" value="false" />
+    </include>
+    <!-- only needed in sim -->
+    <!-- 선택한 위치 입력과 맵을 전달해 차량 위치를 트랙 기준 좌표로도 발행한다. -->
+    <include file="$(find-pkg-share frenet_odom_republisher)/launch/frenet_odom_republisher_launch.xml">
+      <arg name="frenet_bool" value="True" />
+      <arg name="map_path" value="$(var map_path)" />
+      <arg name="map_name" value="$(var map_name)" />
+      <arg name="pose_source" value="$(var pose_source)" />
+    </include>
+  </group>
+
+  <!-- launch real car system -->
+  <!-- 실차에서는 차량 통신과 센서 설정, 실차용 상태 추정을 실행한다. -->
+  <group unless="$(var sim)">
+    <!-- launch teleop -->
+    <include file="$(find-pkg-share f1tenth_stack)/launch/bringup_launch.py">
+      <arg name="joy_teleop_config" value="$(var joy_teleop_config)" />
+      <arg name="vesc_config" value="$(var vesc_config)" />
+      <arg name="sensors_config" value="$(var sensors_config)" />
+      <arg name="mux_config" value="$(var mux_config)" />
+    </include>
+
+    <!-- launch SE -->
+    <include file="$(find-pkg-share state_estimation)/launch/state_estimation_launch.xml">
+      <arg name="racecar_version" value="$(var racecar_version)" />
+      <arg name="mapping_bool" value="False" />
+      <arg name="map_path" value="$(var map_path)" />
+      <arg name="map_name" value="$(var map_name)" />
+      <arg name="frenet_bool" value="True" />
+    </include>
+  </group>
+
+  <!-- launch global parameter node -->
+  <node pkg="stack_master" name="global_parameters" exec="global_parameter_node">
+    <param name="racecar_version" value="$(var racecar_version)" />
+    <param name="sim" value="$(var sim)" />
+    <param name="map_path" value="$(var map_path)" />
+    <!-- Fails with l1 params for some reason
+    <param from="$(find-pkg-share stack_master)/config/$(var racecar_version)/l1_params.yaml" /> -->
+    <param name="use_sim_time" value="$(var sim)" />
+  </node>
+
+  <!-- launch global trajectory republisher -->
+  <node pkg="global_planner" name="global_republisher" exec="global_trajectory_publisher">
+    <param name="map_path" value="$(var map_path)" />
+  </node>
+
+  <!-- launch speed scaler -->
+  <node pkg="speed_scaler" name="speed_scaler" exec="speed_scaler">
+    <!-- 선택한 맵의 속도 배율 설정을 speed_scaler에 전달한다. -->
+    <param from="$(var map_path)/speed_scaling.yaml" />
+  </node>
+
+  <!-- launch lap analyser -->
+  <!-- <node pkg="lap_analyser" name="lap_analyser" exec="lap_analyser" output="screen" /> -->
+
+</launch>
