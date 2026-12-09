@@ -1,0 +1,90 @@
+controller:
+  ros__parameters:
+  # L1 제어기의 lookahead 시간 범위(초)
+  # 속도에 따라 계산되는 lookahead 시간이 이 범위 안에 있도록 제한
+  t_clip_min: 0.1
+  t_clip_max: 6.0
+
+  # L1 lookahead 거리 계산에 사용하는 계수
+  # 일반적으로 속도에 따라 lookahead 거리를 조절하는 데 사용
+  # 이전 설정값
+  # m_l1: 0.583
+  # q_l1: -0.167
+  m_l1: 0.55
+  q_l1: 0.04
+
+  # 속도 기반 lookahead 거리 계산에 추가로 사용하는 계수
+  speed_lookahead: 0.05
+
+  # 횡방향 오차(lat error)를 제어 계산에 반영하는 계수
+  lat_err_coeff: 0.08
+
+  # 조향 안전도를 위해 가속·감속 조건에 따라 조향을 보정하는 설정 예시
+  # acc_scaler_for_steer_safe: 1.2
+  # dec_scaler_for_steer_safe: 0.9
+  # acc_scaler_for_steer_aggressive: 1.1
+
+  # 현재 사용하는 조향 보정 계수
+  acc_scaler_for_steer: 1.0  # 가속 상황 조향 보정
+  dec_scaler_for_steer: 1.0  # 감속 상황 조향 보정
+
+  # 속도 스케일링을 시작·종료하는 기준 속도
+  # 이전 설정값
+  # start_scale_speed: 7.0
+  # end_scale_speed: 8.0
+  start_scale_speed: 5.5
+  end_scale_speed: 7.0
+
+  # 속도 스케일링을 적용할 때 사용하는 감속 비율 계수
+  downscale_factor: 0.05
+
+  # 조향 계산용 lookahead에 속도 영향을 반영하는 정도
+  # 기존 주석 기준: 0.20까지 높이면 랩타임이 짧아질 수 있지만 코너를 더 많이 자를 수 있음
+  # safe/aggressive 설정 예시: 0.0 / 0.175
+  speed_lookahead_for_steer: 0.0
+
+  ## 가속도 기반 속도 제어기 파라미터
+
+  # 가속도 기반 속도 제어 모드 사용 여부
+  vel_accel_mode: False
+
+  # 속도 제어기의 PID 게인
+  # P: 현재 오차, I: 누적 오차, D: 오차 변화량에 반응
+  # 기존 주석 처리된 값과 현재 값이 동일함
+  # vel_ctr_p_gain: 8.0
+  vel_ctr_p_gain: 8.0
+  vel_ctr_i_gain: 0.0
+  vel_ctr_d_gain: 0.5
+
+  ## 앞차 추종(Trailing) 제어기 파라미터
+
+  # 추종 중 가속을 허용할지 여부
+  allow_accel_trailing: False
+
+  # 추종 간격의 단위 선택
+  # True = 거리(m), False = 시간(s)
+  trailing_mode: True
+
+  # 동역학 조건을 우선 고려할지 여부
+  prioritize_dyn: True
+
+  # 추종 목표 간격
+  # trailing_mode가 True이면 거리(m), False이면 시간(s) 기준
+  trailing_gap: 1.5
+
+  # 추종 제어기의 PID 게인
+  # 기존 주석 처리된 P 게인 예시
+  # trailing_p_gain: 1.0
+  trailing_p_gain: 0.3
+  trailing_i_gain: 0.0
+  trailing_d_gain: 0.2
+
+  # 시야가 가려지는 등 앞차를 확인하기 어려울 때 사용하는 속도 설정
+  blind_trailing_speed: 1.2
+
+  # trailing에서 global track(GB track) 상태로 전환할 때 적용하는 속도 스케일 계수
+  # 주석 기준 범위: 0.0~1.0
+  # speed_scale.yaml에서 적용된 속도에 추가로 곱해지는 계수
+  trailing_to_gbtrack_speed_scale: 0.65 # trailing to gbtrack 상태에서 속도 스케일링 계수 (0.0~1.0) -> speed_scale.yaml의 speed scale이 적용된 값에 이 값이 추가 적용되는 것
+
+
