@@ -85,6 +85,6 @@ controller:
   # trailing에서 global track(GB track) 상태로 전환할 때 적용하는 속도 스케일 계수
   # 주석 기준 범위: 0.0~1.0
   # speed_scale.yaml에서 적용된 속도에 추가로 곱해지는 계수
-  trailing_to_gbtrack_speed_scale: 0.65 # trailing to gbtrack 상태에서 속도 스케일링 계수 (0.0~1.0) -> speed_scale.yaml의 speed scale이 적용된 값에 이 값이 추가 적용되는 것
+  trailing_to_gbtrack_speed_scale: 0.65 # trailing to gbtrack 상태에서 속도 스케일링 계수 (0.0~1.0) -> speed_scale.yaml의 speed scale이 적용된 값에 이 값이 추가 적용되는것
 
 
