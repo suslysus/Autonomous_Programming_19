@@ -74,6 +74,9 @@ PP_Controller::main_loop(const std::string& state,
   auto [L1_point, L1_distance] = calc_L1_point(lateral_error);
 
 
+  // 종방향 속도 목표를 계산한다.
+  // 일반 주행에서는 현재 위치보다 조금 앞선 웨이포인트의 제한 속도를 사용한다.
+  // 단, 코너 출구가 가까워지는 상황에서는 조건을 만족할 때 출구 쪽 속도를 미리 반영한다.
   // LONGITUDINAL: Asymmetric Corner-Exit Acceleration Preview + Pre-Corner Safety
   // On corner exits (upcoming wp speed > current wp speed), preview 0.22s ahead to eliminate
   // throttle-lag out of apexes without ever raising top speed or delaying corner-entry braking.
@@ -81,6 +84,11 @@ PP_Controller::main_loop(const std::string& state,
   const Vec2 la_pos{ pose_[0] + v[0]*adv_ts_sp, pose_[1] + v[1]*adv_ts_sp };
   const int idx_la = nearest_waypoint(la_pos, wp_);
   double global_speed = (idx_la >= 0) ? wp_[idx_la][2] : 0.0;
+
+  // GB_TRACK 주행 중이고, 가까운 상대 차량이 없으며 차체가 경로를 안정적으로 따라갈 때만
+  // 짧은 시간 뒤의 웨이포인트를 확인한다.
+  // 미리 보는 위치의 속도 제한이 더 높고 해당 지점의 곡률이 작으면
+  // 코너 탈출 구간의 가속 지연을 줄이도록 목표 속도를 높인다.
 
   if (state_ == "StateType.GB_TRACK" && idx_la >= 0 && !wp_.empty()) {
     bool opp_close = false;
@@ -105,6 +113,9 @@ PP_Controller::main_loop(const std::string& state,
     }
   }
 
+  // 추종 상태에서는 앞차와의 간격을 고려한 속도를 사용한다.
+  // TRAILING_TO_GBTRACK 전환 중에는 전환용 속도 계수를 적용하고,
+  // 그 외 상태에서는 전역 경로의 목표 속도를 사용한다.
   if (state_ == "StateType.TRAILING" && opp_ && frenet_) {
     speed_command_ = trailing_controller(global_speed);
   } else if (state_ == "StateType.TRAILING_TO_GBTRACK") {
@@ -127,6 +138,8 @@ PP_Controller::main_loop(const std::string& state,
   return {speed, 0.0, 0.0, steering_angle, L1_point, L1_distance, idx_nearest_wp_};
 }
 
+// 입력 위치에서 가장 가까운 웨이포인트 인덱스를 찾는다.
+// 웨이포인트가 비어 있으면 -1을 반환한다.
 int PP_Controller::nearest_waypoint(const Vec2& position, const std::vector<WpRow>& waypoints) const {
   if (waypoints.empty()) return -1;
   int best = 0;
@@ -140,6 +153,8 @@ int PP_Controller::nearest_waypoint(const Vec2& position, const std::vector<WpRo
   return best;
 }
 
+// 차량 위치에서 지정한 거리만큼 앞에 있는 웨이포인트를 선택한다.
+// 웨이포인트 간격을 일정하다고 가정해 거리를 인덱스 오프셋으로 변환한다.
 PP_Controller::Vec2
 PP_Controller::waypoint_at_distance_before_car(double distance,
                                                const std::vector<WpRow>& waypoints,
@@ -154,6 +169,8 @@ PP_Controller::waypoint_at_distance_before_car(double distance,
 
 std::pair<double,double> PP_Controller::calc_lateral_error_norm() const {
   // frenet d 사용 (tracks lateral offset from racing line; protects wall-hugging overtakes)
+  // Frenet 좌표의 횡방향 오차 d를 읽어 절댓값으로 사용한다.
+  // 최대 횡오차 범위로 제한한 뒤 속도·조향 보정에 사용할 값으로 변환한다.
   double lateral_error = 0.0;
   if (frenet_) lateral_error = std::abs((*frenet_)[1]); // d
   const double max_lat_e = 0.5, min_lat_e = 0.0;
@@ -167,6 +184,9 @@ double PP_Controller::speed_adjust_lat_err(double global_speed, double lat_e_nor
   const double lat_e = lat_e_norm * 2.0;
   // Physics-based lateral-acceleration utilization:
   // Eliminates phantom speed drops on low-G straights/exits while preserving full hairpin/overtake protection.
+  // 속도와 경로 곡률로 횡가속도 사용률을 추정한다.
+  // 직선·완만한 구간에서 불필요한 감속은 줄이고,
+  // 추월 중이거나 곡률이 큰 구간에서는 코너 대응 감속을 유지한다.
   const double ay_util = clip((speed_now_ * speed_now_ * curvature_waypoints_) / 5.50, 0.0, 1.0);
   const bool is_overtake = (state_.find("OVERTAKE") != std::string::npos);
   const double curv = (is_overtake || curvature_waypoints_ > 0.30)
@@ -175,6 +195,8 @@ double PP_Controller::speed_adjust_lat_err(double global_speed, double lat_e_nor
   return global_speed * (1.0 - lat_e_coeff + lat_e_coeff * std::exp(-lat_e * curv));
 }
 
+// 차량 진행 방향과 최근접 웨이포인트 방향의 차이를 계산해 속도를 보정한다.
+// 방향 오차가 커질수록 목표 속도에 낮은 배율을 적용한다.
 double PP_Controller::speed_adjust_heading(double speed_command) const {
   if (wp_.empty()) return speed_command;
 
@@ -212,6 +234,8 @@ double PP_Controller::speed_adjust_heading(double speed_command) const {
   return speed_command * scale;
 }
 
+// 현재 가속도 평균을 기준으로 조향값을 보정한다.
+// 가속 중에는 가속 조향 계수, 감속 중에는 감속 조향 계수를 적용한다.
 double PP_Controller::acc_scaling(double steer) const {
   double mean_acc = 0.0;
   if (!acc_now_.empty()) {
@@ -223,12 +247,17 @@ double PP_Controller::acc_scaling(double steer) const {
   return steer;
 }
 
+// 속도 구간에 따라 조향 크기를 보정한다.
+// start_scale_speed부터 end_scale_speed까지 설정된 비율만큼 조향을 줄인다.
 double PP_Controller::speed_steer_scaling(double steer, double speed) const {
   const double speed_diff = std::max(0.1, end_scale_speed - start_scale_speed);
   const double factor = 1.0 - clip((speed - start_scale_speed)/speed_diff, 0.0, 1.0) * downscale_factor;
   return steer * factor;
 }
 
+// 앞차와의 간격 및 상대 속도를 이용해 추종 목표 속도를 계산한다.
+// P·I·D 항을 적용하고, 앞차가 보이지 않는 상황에서는 설정된 조건에 따라
+// blind_trailing_speed를 사용한다.
 double PP_Controller::trailing_controller(double global_speed) {
   // opp_[2]=vs, frenet_[0]=s, [2]=vs
   const double opp_s = (*opp_)[0];
@@ -268,6 +297,9 @@ PP_Controller::calc_L1_point(double lateral_error) {
     curvature_waypoints_ = (cnt>0) ? (sum/cnt) : 0.0;
   }
 
+  // 주행 상태와 평균 곡률에 따라 L1 거리를 조절한다.
+  // 추월 중에는 완만한 회피에서 조향 반응을 조정하고,
+  // 급한 코너에서는 L1 거리의 하한을 다르게 적용해 코너 절삭을 줄인다.
   const bool is_overtake = (state_.find("OVERTAKE") != std::string::npos);
   const double eff_m_l1 = is_overtake ? (m_l1 * 0.80) : m_l1;
   double L1_distance = q_l1 + speed_now_ * eff_m_l1;
@@ -298,6 +330,8 @@ PP_Controller::calc_L1_point(double lateral_error) {
   return {L1_point, L1_distance};
 }
 
+// L1 목표점과 차량 진행 방향의 차이로 기본 조향각을 계산한다.
+// 가속도·속도에 따른 보정 후 조향각 변화량을 제한한다.
 double PP_Controller::calc_steering_angle(const Vec2& L1_point,
                                           double L1_distance,
                                           double yaw,
