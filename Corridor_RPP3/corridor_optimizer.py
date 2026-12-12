@@ -457,8 +457,9 @@ class CorridorOptimizer:
                         else 0.0
                     )
                     if k_out > 0.80 and (obstacles[j + 1].s_diff - obstacles[j].s_diff < 1.35):
-                        v[c_mask] = np.minimum(v[c_mask], 0.90)
-                        v_floor[c_mask] = 0.90
+                        # [Corridor-RPP3 추가 수정] 급커브 시케인 최저 속도를 0.90 -> 1.10 m/s로 상향하여 조향 응답성 유지
+                        v[c_mask] = np.minimum(v[c_mask], 1.10)
+                        v_floor[c_mask] = 1.10
         v = np.clip(v, v_floor, v_gb)
 
         # Backward braking pass: physically accurate deceleration before tight maneuvers!
@@ -528,6 +529,8 @@ class CorridorOptimizer:
                 + 95.0 * max(0.0, 0.54 - pass_w_exit)
                 + min(25.0, 250.0 * max(0.0, 0.44 - pass_w_exit))
                 + min(180.0, 2200.0 * max(0.0, 0.44 - pass_w_exit))
+                # [Corridor-RPP3 추가 수정] 반대편 폭이 충분히 넓을 때(>=0.75m) 협소 탈출구(<0.49m) 추가 페널티
+                + (min(180.0, 2200.0 * max(0.0, 0.49 - pass_w_exit)) if opp_pass_w >= 0.75 else 0.0)
             )
             if pass_w < 0.44:
                 collision_pen += 120.0 + 2000.0 * (0.44 - pass_w)
@@ -676,6 +679,12 @@ class CorridorOptimizer:
                 for ps, pside in prev_sides
             )
 
+        # [Corridor-RPP3 추가 수정] s_grid 시작점 이전 구간 곡률 누락 방지를 위해 track.s/kappa에서 직접 곡률 극값 샘플링
+        def _track_kappa_extrema(s_lo_k: float, s_hi_k: float) -> Tuple[float, float]:
+            s_samp = np.linspace(s_lo_k, s_hi_k, 8) % track.max_s
+            k_samp = np.interp(s_samp, track.s, track.kappa)
+            return float(np.max(k_samp)), float(np.min(k_samp))
+
         best_result: Optional[CandidateResult] = None
 
         # Evaluate all 2^M homotopy combinations (M <= 3 -> at most 8)
@@ -738,12 +747,8 @@ class CorridorOptimizer:
                         s_pad_post = min(s_pad_post, 0.14, 0.20 * free_s_next)
                         hard_post = 0.0
                     elif gap_next < 1.65 and sides[idx_o + 1] != side:
-                        obs_k_mask = (s_grid >= obs_s_unw - 0.6) & (s_grid <= obs_s_unw + 0.3)
-                        k_out_next = (
-                            (float(np.max(tr["kappa"][obs_k_mask])) if side == "R" else float(-np.min(tr["kappa"][obs_k_mask])))
-                            if np.any(obs_k_mask)
-                            else 0.0
-                        )
+                        k_max_on, k_min_on = _track_kappa_extrema(obs_s_unw - 0.6, obs_s_unw + 0.3)
+                        k_out_next = k_max_on if side == "R" else -k_min_on
                         rev_stagger_next = (
                             gap_next < 1.35
                             and (
@@ -768,13 +773,10 @@ class CorridorOptimizer:
                         s_pad_pre = min(s_pad_pre, max(0.20, 0.22 * gap_prev))
                     if gap_prev < 1.6:
                         hard_pre = 0.16 if (gap_prev >= 0.85 and sides[idx_o - 1] != side) else 0.14
-                        if 0.85 <= gap_prev < 1.35 and sides[idx_o - 1] != side and obs_list[idx_o - 1].s_diff < 1.45:
-                            k_m_in_pre = (s_grid >= obs_s_unw - 1.5) & (s_grid <= obs_s_unw)
-                            k_in_pre = (
-                                (float(np.max(tr["kappa"][k_m_in_pre])) if side == "L" else float(-np.min(tr["kappa"][k_m_in_pre])))
-                                if np.any(k_m_in_pre)
-                                else 0.0
-                            )
+                        # [Corridor-RPP3 추가 수정] 급커브 외측->내측 조기 전환 판별 gap 범위를 0.65~1.65m로 확장하고 _track_kappa_extrema 사용
+                        if 0.65 <= gap_prev < 1.65 and sides[idx_o - 1] != side and obs_list[idx_o - 1].s_diff < 1.45:
+                            k_max_ip, k_min_ip = _track_kappa_extrema(obs_s_unw - 1.5, obs_s_unw)
+                            k_in_pre = k_max_ip if side == "L" else -k_min_ip
                             if (
                                 k_in_pre > 0.80
                                 and _side_was_committed(obs_list[idx_o - 1].s_center, sides[idx_o - 1])
@@ -782,7 +784,8 @@ class CorridorOptimizer:
                             ):
                                 hard_pre = 0.32
                                 s_pad_pre = 0.40
-                    if gap_prev < 0.85 and sides[idx_o - 1] != side:
+                    # [Corridor-RPP3 추가 수정] 이미 통과한 직전 장애물(s_diff <= 0.05)에는 초근접 pre 축소 미적용
+                    if gap_prev < 0.85 and sides[idx_o - 1] != side and obs_list[idx_o - 1].s_diff > 0.05:
                         free_s_prev = max(0.0, gap_prev - obs.half_s - obs_list[idx_o - 1].half_s)
                         s_pad_pre = min(s_pad_pre, 0.20 * free_s_prev)
                         hard_pre = 0.0
@@ -790,9 +793,20 @@ class CorridorOptimizer:
                     # Never snap s_lo right onto ego's nose when ego is still far on the opposite
                     # lateral side (e.g. just exited a prior opposite-side obstacle); give a smooth
                     # diagonal ramp so Pure Pursuit never dives perpendicularly into a narrow wall.
+                    # [Corridor-RPP3 추가 수정] 근접(<1.25m)·큰 횡이동(>0.65m)이면서 통과 측 벽 여유(>=0.70m)가 충분하면
+                    # s_pad_pre 축소 대신 풀인(hard_pre>=0.32, s_pad_pre>=0.45)을 유지해 조향각 확보
                     req_est = (obs.d_center + obs.half_d + self.obs_d_pad) if side == "L" else (obs.d_center - obs.half_d - self.obs_d_pad)
                     lat_need = (req_est - cur_d) if side == "L" else (cur_d - req_est)
-                    if lat_need > 0.35:
+                    idx_o_g = int(np.argmin(np.abs(s_grid - obs_s_unw)))
+                    room_side = (
+                        (float(tr["dl"][idx_o_g]) - (obs.d_center + obs.half_d))
+                        if side == "L"
+                        else (float(tr["dr"][idx_o_g]) + (obs.d_center - obs.half_d))
+                    )
+                    if obs.s_diff < 1.25 and lat_need > 0.65 and room_side >= 0.70:
+                        hard_pre = max(hard_pre, 0.32)
+                        s_pad_pre = max(s_pad_pre, 0.45)
+                    elif lat_need > 0.35:
                         max_pre = max(0.25, obs.s_diff - obs.half_s - min(0.85, 0.80 * lat_need))
                         s_pad_pre = min(s_pad_pre, max_pre)
                 # Hairpin outer-approach protection: when passing on the OUTSIDE of a sharp curve
@@ -803,7 +817,13 @@ class CorridorOptimizer:
                     if (side == "R" and float(np.max(tr["kappa"][pre_k_mask])) > 0.60) or (
                         side == "L" and float(np.min(tr["kappa"][pre_k_mask])) < -0.60
                     ):
-                        s_pad_pre = min(s_pad_pre, 0.45)
+                        # [Corridor-RPP3 추가 수정] 헤어핀 직후 반대편 장애물(has_hp_rev) 존재 시 s_pad_pre 상한 완화(0.45 -> 0.75)
+                        has_hp_rev = (
+                            idx_o + 1 < len(obs_list)
+                            and (obs_list[idx_o + 1].s_diff - obs.s_diff) < 1.35
+                            and sides[idx_o + 1] != side
+                        )
+                        s_pad_pre = min(s_pad_pre, 0.75 if has_hp_rev else 0.45)
                 s_hard_lo = obs_s_unw - obs.half_s - hard_pre
                 s_hard_hi = obs_s_unw + obs.half_s + hard_post
                 s_lo = obs_s_unw - obs.half_s - s_pad_pre
@@ -834,14 +854,27 @@ class CorridorOptimizer:
                                     np.maximum(req_est_r, lb_hard[tight_r] + 0.04),
                                 )
                     alpha = np.clip((s_grid[app_mask] - (s_lo - 2.2)) / 2.2, 0.0, 1.0)
+                    # [Corridor-RPP3 추가 수정] 타이트 교차 시케인(cand_tight_alt) 접근 시 선형 램프로 코리도어 경계를 점진적으로 당겨 초기 진입선 안정화
+                    ramp_len = min(1.0, max(0.25, s_lo - float(s_grid[0])))
+                    ramp = np.clip((s_grid[app_mask] - (s_lo - ramp_len)) / ramp_len, 0.0, 1.0)
                     if side == "L":
                         tgt_d = 0.45 * min(obs.d_center + obs.half_d + self.obs_d_pad, float(np.median(ub[app_mask])))
                         d_ref[app_mask] = (1.0 - alpha) * max(float(cur_d), 0.0) + alpha * max(tgt_d, 0.0)
-                        lb[app_mask] = np.maximum(lb[app_mask], min(float(cur_d), 0.0))
+                        if cand_tight_alt:
+                            edge_l = max(obs.d_center + obs.half_d + 0.16, 0.0)
+                            lb_ramp = (1.0 - ramp) * min(float(cur_d), 0.0) + ramp * edge_l
+                            lb[app_mask] = np.maximum(lb[app_mask], np.minimum(lb_ramp, ub[app_mask] - 0.05))
+                        else:
+                            lb[app_mask] = np.maximum(lb[app_mask], min(float(cur_d), 0.0))
                     else:
                         tgt_d = 0.45 * max(obs.d_center - obs.half_d - self.obs_d_pad, float(np.median(lb[app_mask])))
                         d_ref[app_mask] = (1.0 - alpha) * min(float(cur_d), 0.0) + alpha * min(tgt_d, 0.0)
-                        ub[app_mask] = np.minimum(ub[app_mask], max(float(cur_d), 0.0))
+                        if cand_tight_alt:
+                            edge_r = min(obs.d_center - obs.half_d - 0.16, 0.0)
+                            ub_ramp = (1.0 - ramp) * max(float(cur_d), 0.0) + ramp * edge_r
+                            ub[app_mask] = np.minimum(ub[app_mask], np.maximum(ub_ramp, lb[app_mask] + 0.05))
+                        else:
+                            ub[app_mask] = np.minimum(ub[app_mask], max(float(cur_d), 0.0))
                     w_ref[app_mask] = 0.12
                 else:
                     w_ref[app_mask] = np.minimum(w_ref[app_mask], 0.02)
@@ -857,7 +890,7 @@ class CorridorOptimizer:
                 # - 탈출 구간(s > s_hard_hi)에서는 outer_cut_pad를 해제하고 ub/lb_track에 맞춰 탈출벽 압박 차단
                 has_close_opp = (
                     (idx_o + 1 < len(obs_list) and (obs_list[idx_o + 1].s_diff - obs.s_diff) < 0.85 and sides[idx_o + 1] != side)
-                    or (idx_o > 0 and (obs.s_diff - obs_list[idx_o - 1].s_diff) < 0.85 and sides[idx_o - 1] != side)
+                    or (idx_o > 0 and obs_list[idx_o - 1].s_diff > 0.05 and (obs.s_diff - obs_list[idx_o - 1].s_diff) < 0.85 and sides[idx_o - 1] != side)
                 )
                 has_med_opp = (
                     (idx_o + 1 < len(obs_list) and (obs_list[idx_o + 1].s_diff - obs.s_diff) < 1.35 and sides[idx_o + 1] != side)
@@ -878,12 +911,8 @@ class CorridorOptimizer:
                     and (obs_list[idx_o + 1].s_diff - obs.s_diff) < 1.65
                     and sides[idx_o + 1] != side
                 )
-                k_mask_out = (s_grid >= obs_s_unw - 0.6) & (s_grid <= obs_s_unw + 0.3)
-                k_out_o = (
-                    (float(np.max(tr["kappa"][k_mask_out])) if side == "R" else float(-np.min(tr["kappa"][k_mask_out])))
-                    if np.any(k_mask_out)
-                    else 0.0
-                )
+                k_max_oo, k_min_oo = _track_kappa_extrema(obs_s_unw - 0.6, obs_s_unw + 0.3)
+                k_out_o = k_max_oo if side == "R" else -k_min_oo
                 rev_stagger_out = (
                     has_next_opp
                     and (
@@ -897,12 +926,8 @@ class CorridorOptimizer:
                     and _side_was_committed(obs.s_center, side)
                     and _side_was_committed(obs_list[idx_o + 1].s_center, sides[idx_o + 1])
                 )
-                k_mask_in = (s_grid >= obs_s_unw - 1.5) & (s_grid <= obs_s_unw)
-                k_in_o = (
-                    (float(np.max(tr["kappa"][k_mask_in])) if side == "L" else float(-np.min(tr["kappa"][k_mask_in])))
-                    if np.any(k_mask_in)
-                    else 0.0
-                )
+                k_max_io, k_min_io = _track_kappa_extrema(obs_s_unw - 1.5, obs_s_unw)
+                k_in_o = k_max_io if side == "L" else -k_min_io
                 gap_prev_in = (obs.s_diff - obs_list[idx_o - 1].s_diff) if idx_o > 0 else 99.0
                 rev_stagger_in = (
                     idx_o > 0
@@ -916,19 +941,40 @@ class CorridorOptimizer:
                 in_curve_from_out = (
                     idx_o > 0
                     and sides[idx_o - 1] != side
-                    and ((0.85 <= gap_prev_in < 1.65 and k_in_o > 0.80) or rev_stagger_in)
+                    and ((0.65 <= gap_prev_in < 1.65 and k_in_o > 0.80) or rev_stagger_in)
                     and obs_list[idx_o - 1].s_diff < 1.45
                     and not has_close_opp
                     and not has_next_opp
                     and _side_was_committed(obs_list[idx_o - 1].s_center, sides[idx_o - 1])
                     and _side_was_committed(obs.s_center, side)
                 )
+                # [Corridor-RPP3 추가 수정] 3연속 급커브 시케인의 중간 내측 장애물(in_curve_from_out_mid) 분리 판별 및
+                # out_curve_to_in+has_next_opp(0.25m) / in_curve_from_out_mid(0.34m) 전용 eff_d_pad 적용
+                in_curve_from_out_mid = (
+                    idx_o > 0
+                    and sides[idx_o - 1] != side
+                    and 0.65 <= gap_prev_in < 1.65
+                    and k_in_o > 0.80
+                    and obs_list[idx_o - 1].s_diff < 1.45
+                    and not has_close_opp
+                    and has_next_opp
+                    and _side_was_committed(obs_list[idx_o - 1].s_center, sides[idx_o - 1])
+                    and _side_was_committed(obs.s_center, side)
+                )
                 rev_pull_pad = 0.18 if in_curve_from_out else 0.0
                 comfort_bias = 0.14 if in_curve_from_out else (0.0 if (has_close_opp or cand_tight_alt) else 0.14)
                 eff_d_pad = (
-                    0.21
-                    if (has_close_opp or out_curve_to_in)
-                    else (self.obs_d_pad if in_curve_from_out else (0.24 if has_med_opp else self.obs_d_pad))
+                    0.25
+                    if (out_curve_to_in and has_next_opp)
+                    else (
+                        0.21
+                        if (has_close_opp or out_curve_to_in)
+                        else (
+                            self.obs_d_pad
+                            if in_curve_from_out
+                            else (0.34 if in_curve_from_out_mid else (0.24 if has_med_opp else self.obs_d_pad))
+                        )
+                    )
                 )
                 if side == "L":
                     # Symmetric Pure Pursuit corner-cutting buffer: when passing on the OUTSIDE
